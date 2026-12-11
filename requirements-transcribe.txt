@@ -1,0 +1,29 @@
+# Optional extras for polyphonic audio transcription (transcribe_audio.py,
+# eval_transcription.py). Without them, transcription still works with the
+# numpy CQT detector (--method cqt) on WAV files.
+#
+# Install (two steps; basic-pitch's own dependency list pulls in
+# TensorFlow/librosa, which are not needed -- only its bundled ONNX model is
+# used, run through onnxruntime):
+#     venv/bin/pip install -r requirements-transcribe.txt
+#     venv/bin/pip install --no-deps basic-pitch==0.4.0
+#
+# Measured install size on top of requirements.txt: about 230 MB
+# (onnxruntime ~80 MB, scipy ~140 MB, the rest small).
+
+onnxruntime>=1.17       # runs basic-pitch's nmp.onnx model
+scipy>=1.10             # polyphase resampling (audio_io.resample)
+soundfile>=0.12         # FLAC/OGG/MP3 reading (ffmpeg on PATH also works)
+mir_eval>=0.7           # cross-check of src/transcribe_eval.py in the tests
+h5py>=3.0               # reads the Deep Salience melody2 weights (src/melody_salience.py)
+
+# Stem separation (transcribe_audio.py --stems, eval_transcription.py --stems)
+# uses Demucs 4 (htdemucs), which needs PyTorch. It is NOT installed from
+# this file: install it in any Python that has torch, e.g.
+#     pip install torch torchaudio   # CUDA wheels about 2.5 GB, CPU about 0.8 GB
+#     pip install demucs==4.0.1      # the htdemucs model (about 80 MB) downloads on first use
+# src/stems.py finds that interpreter itself (TUNE_DEMUCS_PYTHON, then
+# python/python3 on PATH, then python.exe through WSL interop, then this
+# venv) and runs it as a subprocess, so this venv stays torch-free.
+# Tested with demucs 4.0.1, torch 2.5.1+cu121. A GPU makes a 3-minute track
+# take about 10 s instead of about 2 minutes on a CPU.

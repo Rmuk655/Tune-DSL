@@ -18,6 +18,8 @@ chord-sheet companion format and MIDI export.
 
 ## 5.3 Explicitly Out of Scope for v1
 
+(Several of these limits are lifted by the v2 extensions in §5.5.)
+
 - **No runtime variables, loops-over-data, or conditionals.** `let` is
   a compile-time constant; `repeat` unrolls at compile time. There is
   no way for a `.tune` program's behavior to depend on anything not
@@ -29,47 +31,68 @@ chord-sheet companion format and MIDI export.
   the whole program.
 - **No per-instrument or per-pattern effect scoping.** `effect` always
   applies to the entire final mix.
-- **No stereo/spatial audio.** Every backend renders mono.
+- **No stereo/spatial audio.** Every backend renders mono. (Lifted in v2:
+  `pan` and stereo output on all three backends, §5.5.)
 - **No physical-modeling instrument timbres.** Both core Tune
   waveforms and the chord-sheet's instrument presets are simple,
   clearly-scoped approximations (6 basic waveforms), not simulations of
   how a real guitar/veena/tabla/etc. actually produces sound.
-- **`slide` and per-instrument `envelope` are Python-backend-only.**
-  This is a backend-completeness gap rather than a language-scope
-  decision — see §5.4.
+- **`slide` and per-instrument `envelope` were Python-backend-only.**
+  This was a backend-completeness gap rather than a language-scope
+  decision, closed on 2026-12-11 — see §5.4.
 
 ## 5.4 Known Backend Asymmetry (Not a Language Boundary)
 
-Unlike the items in §5.3, `slide` and per-instrument `envelope` *are*
-part of the frozen v1 language — they're just not yet implemented on
-the C++ and MLIR backends. `codegen.py` and `codegen_mlir.py` detect
-either feature in the semantic result and raise a clear,
-backend-specific error rather than silently ignoring it (see
-[../architecture/DECISIONS.md](../architecture/DECISIONS.md)). Porting
-both to the other two backends is the most concrete, well-scoped v1.x
-task this project has (no new syntax needed — matching behavior that
-already exists and is already fully specified on the Python backend).
+**Resolved (2026-12-11).** Unlike the items in §5.3, `slide` and
+per-instrument `envelope` *are* part of the frozen v1 language; for a
+time they ran only on the Python backend, and `codegen.py` and
+`codegen_mlir.py` raised a clear, backend-specific error rather than
+silently ignoring them (ARCH-004). The v2 mixing features (`pan`/stereo,
+`kit`, per-instrument effects, `reverb`) had the same gap. Both
+backends now render all of them: the C++ backend through its full
+per-track renderer (0 LSB from Python on the feature tests), the MLIR
+backend through its legacy path (`slide`/`envelope`, at most 1 LSB) or
+its stem path (bit-exact on its tests). See
+[../architecture/DECISIONS.md](../architecture/DECISIONS.md) ARCH-011.
+The only remaining asymmetry is `--renderer sf2`, a SoundFont renderer
+rather than a synth backend, which runs on the Python backend only.
 
-## 5.5 Likely v2 Candidates
+## 5.5 v2 — Arrangement Extensions (Implemented)
 
-None of these are committed or scheduled — they're the natural next
-steps if the language were to grow:
+v2 lifts several of the §5.3 limits. Every v1 program keeps its meaning
+and renders sample-identical audio; all new syntax is opt-in (see
+[03_LANGUAGE_REFERENCE_MANUAL.md §3.11](03_LANGUAGE_REFERENCE_MANUAL.md)
+and [../architecture/DECISIONS.md](../architecture/DECISIONS.md)
+ARCH-011):
 
-- **Parameterized patterns / pattern transposition** — e.g. `pattern
-  melody(shift) { ... }` or a `transpose <pattern> by <n>` construct,
-  so one melodic shape can be reused at different pitches without
-  copy-pasting it.
-- **Per-`play` effect scoping** — letting one instrument's part run
-  through its own effect chain instead of only a single global one.
-- **Tempo changes mid-song** — a `tempo` statement inside a pattern
-  rather than only at the top level, with a defined interaction with
-  already-scheduled events.
-- **Backend parity for `slide`/`envelope`** (§5.4) — the most concrete
-  and lowest-risk of the candidates here, since it needs no new syntax.
-- **Stereo panning** — a per-instrument or per-event pan value, which
-  would touch every backend's mixing step.
+| v1 limit (§5.3) | v2 construct |
+|---|---|
+| single global tempo | `tempo <bpm> at [bar] <pos>` tempo map |
+| 4/4 implied | `time N/D [at bar B]` time signatures |
+| no reuse at a new pitch | `use <pattern> [transpose n] [@ v]`, `play ... transpose n` |
+| every `play` starts at beat 0 | `play ... at [bar] <pos> repeat <n> @ <v>`, `section` / `song` |
+| no notes across statements | ties (`~`), `tuplet N:M { }` / `triplet { }` |
+| effects only on the mix | `effect ... on <instrument>`, plus `reverb` |
+| mono only | per-instrument `gain`, `pan` (stereo WAV), `program` (MIDI/SF2) |
+| tonal waveforms only | `kit` instrument with `hit` drum statements |
+| flat pitch, rigid machine timing | `vib`/`vibrato`, `bend [t:s, ...]` pitch curves, seeded `humanize` (§3.12) |
+| raw sum, peak normalized to 0.95 | per-instrument `eq`, `compress`, sidechain `duck`; `master` bus with loudness target and limiter (§3.13) |
+| static levels, effects only per track or on the mix | `automate volume` / `fade` on tracks and the master; `bus` / `send` shared effect buses; `master loud`, `drive`, `multiband` (§3.13) |
+| step tempo changes only | tempo ramps: `accel` / `rit to <bpm> over <n> bars`, `tempo A to B from bar X to bar Y` (§3.11, ARCH-016) |
 
-## 5.6 Permanently Out of Scope (Not Just "Not Yet")
+Still deliberately absent: runtime variables and conditionals,
+parameterized patterns (`use ... transpose` covers the common case),
+tempo curves other than a linear-in-beats ramp, and tempo or time
+changes inside a pattern body.
+
+## 5.6 Likely v3 Candidates
+
+None of these are committed or scheduled:
+
+- Tempo ramps moved to §5.5 (implemented, ARCH-016). Curved ramps
+  (exponential or eased tempo curves) remain a candidate.
+
+## 5.7 Permanently Out of Scope (Not Just "Not Yet")
 
 - **Physical-modeling synthesis of real instrument timbres.** This
   would be a fundamentally different (and much larger) project than a

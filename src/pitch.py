@@ -48,14 +48,25 @@ def parse_pitch_name(name: str):
     return pitch_class, octave
 
 
-def pitch_to_freq(name: str) -> float:
-    """Convert e.g. 'C4', 'Cs4', 'Bb3' to a frequency in Hz."""
+def pitch_to_midi(name: str) -> int:
+    """Exact MIDI note number of a pitch name, e.g. 'C4' -> 60, 'Bb3' -> 58."""
     pitch_class, octave = parse_pitch_name(name)
     semitone_in_octave = _PITCH_CLASS_SEMITONE[pitch_class]
     # MIDI note number: C4 = 60 in the common convention (A4 = 69)
-    midi = (octave + 1) * 12 + semitone_in_octave
+    return (octave + 1) * 12 + semitone_in_octave
+
+
+def midi_to_freq(midi: int) -> float:
+    """Equal-tempered frequency of a MIDI note number. pitch_to_freq is
+    exactly midi_to_freq(pitch_to_midi(name)), so a transposed MIDI number
+    gives the bit-identical frequency of writing that pitch directly."""
     semitones_from_a4 = midi - A4_MIDI
     return A4_FREQ * (2.0 ** (semitones_from_a4 / 12.0))
+
+
+def pitch_to_freq(name: str) -> float:
+    """Convert e.g. 'C4', 'Cs4', 'Bb3' to a frequency in Hz."""
+    return midi_to_freq(pitch_to_midi(name))
 
 
 # Sharp-preferred spelling, in Tune's own 's' notation (not '#'), so a name

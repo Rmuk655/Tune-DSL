@@ -74,10 +74,14 @@ def api_compile():
     data = request.get_json(force=True)
     source = data.get("source", "")
     backend = data.get("backend", "python")
+    renderer = data.get("renderer", "synth")
 
     result, error = compile_source(source, backend)
     if error:
         return jsonify({"ok": False, "error": error}), 400
+    if renderer == "sf2" and backend in ("cpp", "mlir"):
+        return jsonify({"ok": False, "error": f"the SoundFont renderer needs the Python "
+                                              f"backend, not {backend}"}), 400
 
     token = uuid.uuid4().hex
     wav_path = os.path.join(OUTPUT_DIR, f"{token}.wav")
@@ -115,9 +119,17 @@ def api_compile():
                 compile_and_run_mlir(result, wav_path)
             except MlirBackendError as e:
                 return jsonify({"ok": False, "error": str(e)}), 400
+        elif renderer == "sf2":
+            from sf2_render import render_sf2, write_wav_any, Sf2RenderError
+            try:
+                samples = render_sf2(result)
+            except Sf2RenderError as e:
+                return jsonify({"ok": False, "error": str(e)}), 400
+            write_wav_any(wav_path, samples)
         else:
+            from sf2_render import write_wav_any
             samples = ref.render_program(result)
-            ref.write_wav(wav_path, samples)
+            write_wav_any(wav_path, samples)
     except Exception as e:
         return jsonify({"ok": False, "error": f"internal error: {e}\n{traceback.format_exc()}"}), 500
 
@@ -138,12 +150,38 @@ def api_compile():
         "dce_eliminated": result.dce_eliminated,
         "num_instruments": len(result.instruments),
         "num_plays": len(result.plays),
+        "renderer": "sf2" if renderer == "sf2" else "synth",
     })
+
+
+REFERENCE_EXTS = (".wav", ".flac", ".ogg", ".mp3")
+AUDIO_MIMETYPES = {".wav": "audio/wav", ".flac": "audio/flac", ".ogg": "audio/ogg",
+                   ".mp3": "audio/mpeg"}
+
+
+def _save_reference(upload, token):
+    """Stash an uploaded reference under its own extension (.wav, .flac,
+    .ogg, .mp3; anything else is saved as .wav and left to the loader)."""
+    ext = os.path.splitext(upload.filename)[1].lower()
+    if ext not in REFERENCE_EXTS:
+        ext = ".wav"
+    path = os.path.join(OUTPUT_DIR, f"{token}_reference{ext}")
+    upload.save(path)
+    return path
+
+
+def _find_reference(token):
+    for ext in REFERENCE_EXTS:
+        path = os.path.join(OUTPUT_DIR, f"{token}_reference{ext}")
+        if os.path.isfile(path):
+            return path
+    return None
 
 
 @app.route("/api/audio/<path:filename>")
 def api_audio(filename):
-    return send_from_directory(OUTPUT_DIR, filename, mimetype="audio/wav")
+    ext = os.path.splitext(filename)[1].lower()
+    return send_from_directory(OUTPUT_DIR, filename, mimetype=AUDIO_MIMETYPES.get(ext, "audio/wav"))
 
 
 @app.route("/api/export-midi", methods=["POST"])
@@ -155,10 +193,13 @@ def api_export_midi():
     if error:
         return jsonify({"ok": False, "error": error}), 400
 
-    from midi_export import export_midi
+    from midi_export import export_midi, MidiExportError
     token = uuid.uuid4().hex
     midi_path = os.path.join(OUTPUT_DIR, f"{token}.mid")
-    export_midi(result, midi_path)
+    try:
+        export_midi(result, midi_path)
+    except MidiExportError as e:
+        return jsonify({"ok": False, "error": str(e)}), 400
     return jsonify({"ok": True, "midi_url": f"/api/midi/{token}.mid"})
 
 
@@ -187,8 +228,7 @@ def api_transcribe():
     waveform = request.form.get("waveform", "sine")
 
     token = uuid.uuid4().hex
-    ref_path = os.path.join(OUTPUT_DIR, f"{token}_reference.wav")
-    upload.save(ref_path)
+    ref_path = _save_reference(upload, token)
 
     try:
         source_text = transcribe_to_tune(ref_path, tempo_bpm=tempo_bpm, waveform=waveform)
@@ -201,7 +241,7 @@ def api_transcribe():
         "ok": True,
         "source": source_text,
         "reference_token": token,
-        "reference_audio_url": f"/api/audio/{token}_reference.wav",
+        "reference_audio_url": f"/api/audio/{os.path.basename(ref_path)}",
     })
 
 
@@ -220,13 +260,11 @@ def api_compare():
         return jsonify({"ok": False, "error": "that compiled audio has expired -- compile again"}), 400
 
     if "audio" in request.files and request.files["audio"].filename:
-        token = uuid.uuid4().hex
-        expected_path = os.path.join(OUTPUT_DIR, f"{token}_reference.wav")
-        request.files["audio"].save(expected_path)
+        expected_path = _save_reference(request.files["audio"], uuid.uuid4().hex)
     else:
         reference_token = request.form.get("reference_token", "")
-        expected_path = os.path.join(OUTPUT_DIR, f"{reference_token}_reference.wav")
-        if not reference_token or not os.path.isfile(expected_path):
+        expected_path = _find_reference(reference_token) if reference_token.isalnum() else None
+        if expected_path is None:
             return jsonify({"ok": False, "error": "no reference audio -- upload one, or transcribe one first"}), 400
 
     try:

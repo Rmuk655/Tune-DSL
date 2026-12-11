@@ -1,0 +1,676 @@
+# Kangal Irandal: full multi-track arrangement (v2 syntax).
+#
+# Data source: the repo's chord sheet only
+# (examples/chordsheets/kangal_irandal.tune): tempo 106, 4/4, C minor,
+#   chorus  Cm Bb Ab F | Fm6 Bb Bb Gm
+#   verse   Cm Bb Ab F | Fm6 Bb Gm Cm
+#
+# The song structure (intro, chorus, verse, chorus, outro), the chord
+# voicings, the drum groove, the bass and strum rhythms and the
+# instrument choices are OUR ARRANGEMENT. They are not a transcription
+# of the recording. No recording was used to write this file.
+#
+# Layout (32 bars, about 73 s plus the reverb tail):
+#   bars  1-4   intro    pad + keys swelling in; tabla tihai on bar 4
+#                        lands on the first chorus downbeat
+#   bars  5-12  chorus   full band + melody slot, tabla theka under the
+#                        kit, turnaround on bar 8, tom fill on bar 12
+#   bars 13-20  verse    breakdown: tabla keherwa, bass, soft keys and pad
+#                        (bars 13-16); guitar and the light kit groove
+#                        join on bars 17-19; bar 20 builds (snare roll,
+#                        tabla tihai, bass walk-up, pad swell)
+#   bars 21-28  chorus   as the first, a little lifted (open hats, pad
+#                        and flute up 1.5 dB)
+#   bars 29-32  outro    ritardando 106 to 88 bpm over bars 30-31, a
+#                        tabla tihai into the last bar, the flute's
+#                        closing cadence, one held C minor chord at 88
+#
+# Render:
+#   python tune.py examples/songs/kangal_irandal_full.tune -o build/ki.wav
+#   python tune.py examples/songs/kangal_irandal_full.tune --renderer sf2 \
+#       -o build/ki_sf2.wav --export-midi build/ki.mid
+
+tempo 106
+time 4/4
+# The tempo falls evenly per beat from the start of bar 30 to the start
+# of bar 32; the last bar (the held chord) stays at 88.
+rit to 88 over 2 bars at bar 30
+
+# GM programs are 1-based: 34 Electric Bass (finger), 26 Acoustic Guitar
+# (steel), 5 Electric Piano 1, 89 Pad 1 (new age), 74 Flute.
+instrument drums = kit gain 1.0 program 1
+instrument bass  = square envelope 0.005 0.08 gain 0.45 pan -0.1 program 34
+instrument gtr   = pulse envelope 0.003 0.25 gain 0.22 pan 0.3 program 26
+instrument keys  = sine envelope 0.01 0.3 gain 0.45 pan -0.3 program 5
+instrument pad   = saw envelope 0.4 0.8 gain 0.42 program 89
+# The flute's own vibrato waits 0.35 s, so only notes of a beat or longer
+# (0.57 s at 106 bpm) start to sing; the eighth notes stay straight.
+instrument lead  = sine envelope 0.03 0.15 gain 0.9 pan 0.05 program 74 vibrato 5.2 0.1 delay 0.35
+# Tabla with the dayan tuned to the tonic C; it shares the drum kit's
+# GM program (all kits play on MIDI channel 10 with one program).
+instrument tabla = kit tune C4 gain 0.5 pan 0.2 program 1
+
+# A player's feel: small seeded timing and velocity jitter, more on the
+# hand drum and the flute, less on the bass that locks with the kick, none
+# on the slow pad (same seed, same render every time).
+humanize timing 6 ms velocity 0.06 seed 4 on lead
+humanize timing 4 ms velocity 0.05 seed 2 on drums
+humanize timing 8 ms velocity 0.08 seed 5 on tabla
+humanize timing 5 ms velocity 0.05 seed 3 on gtr
+humanize timing 3 ms velocity 0.04 seed 6 on keys
+humanize timing 2 ms velocity 0.03 seed 7 on bass
+
+effect lowpass 1500 on pad
+effect delay 0.283 0.15 on lead
+
+# One shared room (a send/return bus) instead of a reverb on the pad
+# alone: the pad, keys, flute, guitar and tabla sit in the same space. The
+# bus reverb is wet only (mix 1.0); each send sets how much of a track
+# goes in.
+bus room = reverb 2.0 1.0
+effect lowpass 6000 on room
+send pad to room -9 dB
+send keys to room -15 dB
+send lead to room -18 dB
+send gtr to room -22 dB
+send tabla to room -20 dB
+
+# Section dynamics. The pad swells in over the intro, drops 3 dB for the
+# verse breakdown, swells over bars 19-21 into the second chorus (1.5 dB
+# above the first) and settles back for the outro. The flute is 1.5 dB up
+# in the second chorus. No fade-out: the master eases down 3 dB over the
+# ritardando (bars 30-31), and the song ends on the held chord and its
+# natural reverb tail.
+automate volume [bar 1: -18 dB, bar 5: 0 dB, bar 12.75: 0 dB, bar 13: -3 dB, bar 19: -3 dB, bar 21: 1.5 dB, bar 28.5: 1.5 dB, bar 29: 0 dB] on pad
+automate volume [bar 13: 0 dB, bar 21: 1.5 dB] on lead
+automate volume [bar 30: 0 dB, bar 32: -3 dB]
+fade in 4 bars on keys
+
+# Mix and master (mixing.py): high-pass everything but bass and drums to
+# clear the low end, compress bass and lead for a steady level, duck the
+# bass (and a little of the pad) on every kick, then the loud master:
+# the pop tone and glue compression, soft saturation ahead of the limiter,
+# a wider image, about -9.5 LUFS and a -1 dB true-peak ceiling.
+eq highpass 35 on bass
+eq peak 220 gain -2 q 1.2 on bass
+compress threshold -22 ratio 4 attack 8 ms release 120 ms makeup 2 on bass
+duck from drums kick depth 5 release 90 ms on bass
+eq highpass 120 on gtr
+eq peak 2500 gain -1.5 q 1.0 on gtr        # leave the flute's presence band to the flute
+eq highpass 150 on keys
+eq highpass 180 on pad
+eq peak 400 gain -2 q 0.9 on pad
+duck from drums kick depth 2.5 release 150 ms on pad
+eq highpass 70 on tabla                    # the bayan stays above the kick
+eq peak 350 gain -2 q 1.0 on tabla         # less boxiness
+eq highpass 200 on lead
+eq peak 2500 gain 1.5 q 1.0 on lead
+compress threshold -20 ratio 3 attack 10 ms release 150 ms on lead
+master loud
+
+# ---------------------------------------------------------------------
+# Drums (one bar per pattern)
+# ---------------------------------------------------------------------
+pattern groove {
+  hit [kick, hihat] : 1/2
+  hit hihat : 1/2 @ 0.45
+  hit [snare, hihat] : 1/2 @ 0.9
+  hit hihat : 1/2 @ 0.45
+  hit [kick, hihat] : 1/2
+  hit [kick, hihat] : 1/2 @ 0.6
+  hit [snare, hihat] : 1/2 @ 0.9
+  hit hihat : 1/2 @ 0.45
+}
+
+# Second chorus: the last eighth opens the hat, a lift on every bar.
+pattern groove_lift {
+  hit [kick, hihat] : 1/2
+  hit hihat : 1/2 @ 0.45
+  hit [snare, hihat] : 1/2 @ 0.9
+  hit hihat : 1/2 @ 0.45
+  hit [kick, hihat] : 1/2
+  hit [kick, hihat] : 1/2 @ 0.6
+  hit [snare, hihat] : 1/2 @ 0.9
+  hit openhat : 1/2 @ 0.5
+}
+
+# Mid-chorus turnaround (end of the first four-bar phrase): sixteenth
+# snare pickups on beat 4 into the crash on the next bar.
+pattern groove_turn {
+  hit [kick, hihat] : 1/2
+  hit hihat : 1/2 @ 0.45
+  hit [snare, hihat] : 1/2 @ 0.9
+  hit hihat : 1/2 @ 0.45
+  hit [kick, hihat] : 1/2
+  hit [kick, hihat] : 1/2 @ 0.6
+  hit [snare, hihat] : 1/4 @ 0.9
+  hit snare : 1/4 @ 0.45
+  hit snare : 1/4 @ 0.55
+  hit [snare, openhat] : 1/4 @ 0.7
+}
+
+pattern chorus_drums {
+  use groove
+  use groove
+  use groove
+  use groove_turn
+  use groove
+  use groove
+  use groove
+}
+pattern chorus2_drums {
+  use groove_lift
+  use groove_lift
+  use groove_lift
+  use groove_turn
+  use groove_lift
+  use groove_lift
+  use groove_lift
+}
+
+# Verse breakdown: no kick backbeat, only a pedal hat on 2 and 4 under a
+# soft shaker; the tabla carries the rhythm.
+pattern verse_light {
+  hit [kick, shaker] : 1/2 @ 0.5
+  hit shaker : 1/2 @ 0.3
+  hit [pedalhat, shaker] : 1/2 @ 0.5
+  hit shaker : 1/2 @ 0.3
+  hit shaker : 1/2 @ 0.4
+  hit shaker : 1/2 @ 0.3
+  hit [pedalhat, shaker] : 1/2 @ 0.5
+  hit shaker : 1/2 @ 0.3
+}
+
+pattern verse_groove {
+  hit [kick, pedalhat] : 1/2 @ 0.8
+  hit pedalhat : 1/2 @ 0.4
+  hit [rim, pedalhat] : 1/2 @ 0.7
+  hit pedalhat : 1/2 @ 0.4
+  hit [kick, pedalhat] : 1/2 @ 0.75
+  hit shaker : 1/2 @ 0.4
+  hit [rim, pedalhat] : 1/2 @ 0.7
+  hit shaker : 1/2 @ 0.4
+}
+
+# Bar 20 build: one kick, then a two-beat sixteenth snare roll that
+# grows into the second chorus (it shares the tabla tihai's grid).
+pattern verse_build {
+  hit [kick, pedalhat] : 1 @ 0.7
+  rest : 1
+  hit snare : 1/4 @ 0.25
+  hit snare : 1/4 @ 0.3
+  hit snare : 1/4 @ 0.38
+  hit snare : 1/4 @ 0.45
+  hit snare : 1/4 @ 0.53
+  hit snare : 1/4 @ 0.62
+  hit snare : 1/4 @ 0.72
+  hit snare : 1/4 @ 0.85
+}
+
+pattern verse_drums {
+  use verse_light
+  use verse_light
+  use verse_light
+  use verse_light
+  use verse_groove
+  use verse_groove
+  use verse_groove
+  use verse_build
+}
+
+pattern fill {
+  hit [kick, hihat] : 1/2
+  hit hihat : 1/2 @ 0.45
+  hit [snare, hihat] : 1/2 @ 0.9
+  hit snare : 1/2 @ 0.6
+  hit snare : 1/2 @ 0.7
+  hit hitom : 1/2 @ 0.8
+  hit midtom : 1/2 @ 0.85
+  hit lowtom : 1/2 @ 0.9
+}
+
+# Outro bar 31: only a pedal hat on the beats, so the tabla tihai and the
+# ritardando are heard.
+pattern outro_hold {
+  hit pedalhat : 1 @ 0.45
+  hit pedalhat : 1 @ 0.35
+  hit pedalhat : 1 @ 0.4
+  hit pedalhat : 1 @ 0.35
+}
+
+pattern crash_hit { hit crash : 4 @ 0.8 }
+pattern final_hit { hit [crash, kick] : 4 }
+
+# ---------------------------------------------------------------------
+# Tabla. Keherwa (8 matras, one bar of eighths):
+#   dha ge na tin | na ka dhin na
+# with a variation bar closing every four-bar phrase, a busier chorus
+# theka (sixteenth ge and ka grace strokes), and a tihai: "tirakita dha"
+# three times, the last dha falling on the next bar's downbeat (sam),
+# which the following pattern (or the final stroke) plays.
+# ---------------------------------------------------------------------
+pattern keherwa {
+  hit dha : 1/2 @ 0.9
+  hit ge : 1/2 @ 0.6
+  hit na : 1/2 @ 0.7
+  hit tin : 1/2 @ 0.6
+  hit na : 1/2 @ 0.65
+  hit ka : 1/2 @ 0.5
+  hit dhin : 1/2 @ 0.75
+  hit na : 1/2 @ 0.6
+}
+
+pattern keherwa_var {
+  hit dha : 1/2 @ 0.9
+  hit na : 1/4 @ 0.5
+  hit ka : 1/4 @ 0.45
+  hit tin : 1/2 @ 0.65
+  hit na : 1/2 @ 0.6
+  hit na : 1/2 @ 0.7
+  hit ka : 1/2 @ 0.5
+  hit dhin : 1/4 @ 0.7
+  hit dhin : 1/4 @ 0.6
+  hit na : 1/2 @ 0.65
+}
+
+pattern keherwa_chorus {
+  hit dha : 1/2 @ 0.9
+  hit ge : 1/4 @ 0.55
+  hit ge : 1/4 @ 0.45
+  hit na : 1/2 @ 0.7
+  hit tin : 1/2 @ 0.6
+  hit na : 1/2 @ 0.65
+  hit ka : 1/2 @ 0.5
+  hit dhin : 1/2 @ 0.75
+  hit na : 1/4 @ 0.55
+  hit ka : 1/4 @ 0.45
+}
+
+pattern tirakita { hit na : 1/4  hit tin : 1/4 @ 0.8  hit ka : 1/4 @ 0.7  hit na : 1/4 @ 0.85 }
+pattern tihai {
+  use tirakita @ 0.6
+  hit dha : 1/2 @ 0.7
+  use tirakita @ 0.72
+  hit dha : 1/2 @ 0.82
+  use tirakita @ 0.85
+}
+
+pattern tabla_chorus {
+  repeat 2 {
+    use keherwa_chorus
+    use keherwa_chorus
+    use keherwa_chorus
+    use keherwa_var
+  }
+}
+pattern tabla_verse {
+  use keherwa
+  use keherwa
+  use keherwa
+  use keherwa_var
+  use keherwa
+  use keherwa
+  use keherwa_var
+  use tihai
+}
+pattern tabla_outro {
+  use keherwa
+  use keherwa_var
+  use tihai
+  hit dha : 4
+}
+
+# ---------------------------------------------------------------------
+# Bass: root on beat 1, fifth on beat 3; the last eighth of each bar
+# approaches the next root by step or half step. The roots step down
+# C2 Bb1 Ab1 and turn up to F2, so the line descends with the chords
+# instead of leaping a seventh. Fm6 gets its sixth (D) on beat 3.
+# ---------------------------------------------------------------------
+pattern bass_chorus_head {           # Cm Bb Ab F | Fm6 Bb Bb
+  note C2 : 3/2   note C2 : 1/2 @ 0.6   note G2 : 3/2   note C2 : 1/2 @ 0.65
+  note Bb1 : 3/2  note Bb1 : 1/2 @ 0.6  note F2 : 3/2   note Bb1 : 1/2 @ 0.65
+  note Ab1 : 3/2  note Ab1 : 1/2 @ 0.6  note Eb2 : 3/2  note E2 : 1/2 @ 0.65
+  note F2 : 3/2   note F2 : 1/2 @ 0.6   note C2 : 3/2   note E2 : 1/2 @ 0.65
+  note F2 : 3/2   note F2 : 1/2 @ 0.6   note D2 : 3/2   note C2 : 1/2 @ 0.65
+  note Bb1 : 3/2  note Bb1 : 1/2 @ 0.6  note F2 : 3/2   note Bb1 : 1/2 @ 0.6
+  note Bb1 : 3/2  note Bb1 : 1/2 @ 0.6  note F2 : 3/2   note Fs2 : 1/2 @ 0.65
+}
+pattern bass_chorus {                # + Gm, leading tone B into the verse's C
+  use bass_chorus_head
+  note G2 : 3/2   note G2 : 1/2 @ 0.6   note D2 : 3/2   note B1 : 1/2 @ 0.65
+}
+pattern bass_chorus2 {               # + Gm, E into the outro's F
+  use bass_chorus_head
+  note G2 : 3/2   note G2 : 1/2 @ 0.6   note D2 : 3/2   note E2 : 1/2 @ 0.65
+}
+pattern bass_verse {                 # half-note roots: sparser than the chorus
+  note C2 : 2 @ 0.85   note G2 : 3/2 @ 0.7   note C2 : 1/2 @ 0.55
+  note Bb1 : 2 @ 0.85  note F2 : 3/2 @ 0.7   note Bb1 : 1/2 @ 0.55
+  note Ab1 : 2 @ 0.85  note Eb2 : 3/2 @ 0.7  note E2 : 1/2 @ 0.55
+  note F2 : 2 @ 0.85   note C2 : 3/2 @ 0.7   note E2 : 1/2 @ 0.55
+  note F2 : 2 @ 0.85   note D2 : 3/2 @ 0.7   note C2 : 1/2 @ 0.55
+  note Bb1 : 2 @ 0.85  note F2 : 3/2 @ 0.7   note Fs2 : 1/2 @ 0.55
+  note G2 : 2 @ 0.85   note D2 : 3/2 @ 0.7   note B1 : 1/2 @ 0.6
+  # bar 20: walk up C Eb F F# G, the fifth falling to the chorus's C
+  note C2 : 1 @ 0.8    note Eb2 : 1 @ 0.75   note F2 : 1 @ 0.8
+  note Fs2 : 1/2 @ 0.8 note G2 : 1/2 @ 0.9
+}
+pattern bass_outro {                 # Fm6 Bb Gm | Cm held
+  note F2 : 2 @ 0.85   note D2 : 3/2 @ 0.7   note C2 : 1/2 @ 0.55
+  note Bb1 : 2 @ 0.85  note F2 : 3/2 @ 0.7   note Fs2 : 1/2 @ 0.55
+  note G2 : 2 @ 0.8    note D2 : 3/2 @ 0.65  note B1 : 1/2 @ 0.6
+  note C2 : 4
+}
+
+# ---------------------------------------------------------------------
+# Guitar: one bar of down/up strumming (D . D U . U D U).
+# A down strum lists the strings low to high, an up strum high to low.
+# F and Gm are open shapes with the third on top, so no third sits
+# low in the register.
+# ---------------------------------------------------------------------
+pattern strum_min {                  # Cm shape
+  strum [G3, C4, Eb4, G4] : 1 delay 0.012 @ 0.8
+  strum [G3, C4, Eb4, G4] : 1/2 delay 0.012 @ 0.7
+  strum [G4, Eb4, C4, G3] : 1 delay 0.010 @ 0.5
+  strum [G4, Eb4, C4, G3] : 1/2 delay 0.010 @ 0.5
+  strum [G3, C4, Eb4, G4] : 1/2 delay 0.012 @ 0.7
+  strum [G4, Eb4, C4, G3] : 1/2 delay 0.010 @ 0.5
+}
+pattern strum_maj {                  # Bb shape; -2 gives Ab
+  strum [F3, Bb3, D4, F4] : 1 delay 0.012 @ 0.8
+  strum [F3, Bb3, D4, F4] : 1/2 delay 0.012 @ 0.7
+  strum [F4, D4, Bb3, F3] : 1 delay 0.010 @ 0.5
+  strum [F4, D4, Bb3, F3] : 1/2 delay 0.010 @ 0.5
+  strum [F3, Bb3, D4, F4] : 1/2 delay 0.012 @ 0.7
+  strum [F4, D4, Bb3, F3] : 1/2 delay 0.010 @ 0.5
+}
+pattern strum_f {                    # F = F C F A
+  strum [F3, C4, F4, A4] : 1 delay 0.012 @ 0.8
+  strum [F3, C4, F4, A4] : 1/2 delay 0.012 @ 0.7
+  strum [A4, F4, C4, F3] : 1 delay 0.010 @ 0.5
+  strum [A4, F4, C4, F3] : 1/2 delay 0.010 @ 0.5
+  strum [F3, C4, F4, A4] : 1/2 delay 0.012 @ 0.7
+  strum [A4, F4, C4, F3] : 1/2 delay 0.010 @ 0.5
+}
+pattern strum_m6 {                   # Fm6 = F Ab C D
+  strum [Ab3, C4, D4, F4] : 1 delay 0.012 @ 0.8
+  strum [Ab3, C4, D4, F4] : 1/2 delay 0.012 @ 0.7
+  strum [F4, D4, C4, Ab3] : 1 delay 0.010 @ 0.5
+  strum [F4, D4, C4, Ab3] : 1/2 delay 0.010 @ 0.5
+  strum [Ab3, C4, D4, F4] : 1/2 delay 0.012 @ 0.7
+  strum [F4, D4, C4, Ab3] : 1/2 delay 0.010 @ 0.5
+}
+pattern strum_gm {                   # Gm = G D G Bb
+  strum [G3, D4, G4, Bb4] : 1 delay 0.012 @ 0.8
+  strum [G3, D4, G4, Bb4] : 1/2 delay 0.012 @ 0.7
+  strum [Bb4, G4, D4, G3] : 1 delay 0.010 @ 0.5
+  strum [Bb4, G4, D4, G3] : 1/2 delay 0.010 @ 0.5
+  strum [G3, D4, G4, Bb4] : 1/2 delay 0.012 @ 0.7
+  strum [Bb4, G4, D4, G3] : 1/2 delay 0.010 @ 0.5
+}
+
+# Verse: three strums a bar (1, the "and" of 2, the "and" of 3), the
+# same push as the keys, softer.
+pattern light_m6 {
+  strum [Ab3, C4, D4, F4] : 3/2 delay 0.015 @ 0.55
+  strum [F4, D4, C4, Ab3] : 1 delay 0.012 @ 0.35
+  strum [Ab3, C4, D4, F4] : 3/2 delay 0.015 @ 0.45
+}
+pattern light_maj {
+  strum [F3, Bb3, D4, F4] : 3/2 delay 0.015 @ 0.55
+  strum [F4, D4, Bb3, F3] : 1 delay 0.012 @ 0.35
+  strum [F3, Bb3, D4, F4] : 3/2 delay 0.015 @ 0.45
+}
+pattern light_gm {
+  strum [G3, D4, G4, Bb4] : 3/2 delay 0.015 @ 0.55
+  strum [Bb4, G4, D4, G3] : 1 delay 0.012 @ 0.35
+  strum [G3, D4, G4, Bb4] : 3/2 delay 0.015 @ 0.45
+}
+pattern light_min {
+  strum [G3, C4, Eb4, G4] : 3/2 delay 0.015 @ 0.55
+  strum [G4, Eb4, C4, G3] : 1 delay 0.012 @ 0.35
+  strum [G3, C4, Eb4, G4] : 3/2 delay 0.015 @ 0.45
+}
+
+pattern gtr_a {                      # Cm Bb Ab F
+  use strum_min
+  use strum_maj
+  use strum_maj transpose -2
+  use strum_f
+}
+pattern gtr_chorus {
+  use gtr_a
+  use strum_m6
+  use strum_maj
+  use strum_maj
+  use strum_gm
+}
+pattern gtr_verse {                  # bars 17-20 only: Fm6 Bb Gm Cm
+  use light_m6
+  use light_maj
+  use light_gm
+  use light_min
+}
+pattern gtr_outro {
+  use strum_m6
+  use strum_maj
+  use light_gm
+  strum [G3, C4, Eb4, G4] : 4 delay 0.03 @ 0.7
+}
+
+# ---------------------------------------------------------------------
+# Keys: voice-led block chords around C4, pushed on the "and" of 2.
+# Every change moves each voice by a step or keeps a common tone:
+# C Eb G > Bb D F > Ab C Eb > A C F > Ab C D F > Bb D F > Bb D G > C Eb G
+# ---------------------------------------------------------------------
+pattern keys_bar_min {               # Cm
+  chord [C4, Eb4, G4] : 3/2 @ 0.7
+  chord [C4, Eb4, G4] : 5/2 @ 0.5
+}
+pattern keys_bar_maj {               # Bb; -2 gives Ab
+  chord [Bb3, D4, F4] : 3/2 @ 0.7
+  chord [Bb3, D4, F4] : 5/2 @ 0.5
+}
+pattern keys_bar_f {                 # F in first inversion, C held from Ab
+  chord [A3, C4, F4] : 3/2 @ 0.7
+  chord [A3, C4, F4] : 5/2 @ 0.5
+}
+pattern keys_bar_m6 {                # Fm6
+  chord [Ab3, C4, D4, F4] : 3/2 @ 0.7
+  chord [Ab3, C4, D4, F4] : 5/2 @ 0.5
+}
+pattern keys_bar_gm {                # Gm
+  chord [Bb3, D4, G4] : 3/2 @ 0.7
+  chord [Bb3, D4, G4] : 5/2 @ 0.5
+}
+
+pattern keys_a {
+  use keys_bar_min
+  use keys_bar_maj
+  use keys_bar_maj transpose -2
+  use keys_bar_f
+}
+pattern keys_chorus {
+  use keys_a
+  use keys_bar_m6
+  use keys_bar_maj
+  use keys_bar_maj
+  use keys_bar_gm
+}
+pattern keys_verse {                 # half notes, softer: the verse breathes
+  chord [C4, Eb4, G4] : 2 @ 0.5      chord [C4, Eb4, G4] : 2 @ 0.4
+  chord [Bb3, D4, F4] : 2 @ 0.5      chord [Bb3, D4, F4] : 2 @ 0.4
+  chord [Ab3, C4, Eb4] : 2 @ 0.5     chord [Ab3, C4, Eb4] : 2 @ 0.4
+  chord [A3, C4, F4] : 2 @ 0.5       chord [A3, C4, F4] : 2 @ 0.4
+  chord [Ab3, C4, D4, F4] : 2 @ 0.55 chord [Ab3, C4, D4, F4] : 2 @ 0.45
+  chord [Bb3, D4, F4] : 2 @ 0.55     chord [Bb3, D4, F4] : 2 @ 0.45
+  chord [Bb3, D4, G4] : 2 @ 0.6      chord [Bb3, D4, G4] : 2 @ 0.5
+  chord [C4, Eb4, G4] : 3/2 @ 0.6    chord [C4, Eb4, G4] : 5/2 @ 0.55
+}
+pattern keys_intro {                 # soft whole notes
+  chord [C4, Eb4, G4] : 4 @ 0.45
+  chord [Bb3, D4, F4] : 4 @ 0.45
+  chord [Ab3, C4, Eb4] : 4 @ 0.45
+  chord [A3, C4, F4] : 4 @ 0.5
+}
+pattern keys_outro {
+  chord [Ab3, C4, D4, F4] : 4 @ 0.5
+  chord [Bb3, D4, F4] : 4 @ 0.5
+  chord [Bb3, D4, G4] : 4 @ 0.45
+  chord [G3, C4, Eb4, G4] : 4 @ 0.45
+}
+
+# ---------------------------------------------------------------------
+# Pad: open voicings above the pad's 180 Hz high-pass (lowest note F3),
+# one chord per bar, the third never at the bottom except over F and Gm
+# (A3, Bb3: clear of the low mud). Common tones hold (Eb4 and C5 from Cm
+# through Ab; D4 from Fm6 through Gm). The two Bb bars of the chorus are
+# tied into one held chord.
+# ---------------------------------------------------------------------
+pattern pad_a {
+  chord [G3, Eb4, C5] : 4
+  chord [F3, D4, Bb4] : 4
+  chord [Ab3, Eb4, C5] : 4
+  chord [A3, F4, C5] : 4
+}
+pattern pad_chorus_b {
+  chord [Ab3, D4, F4, C5] : 4
+  chord [Bb3, D4, F4, Bb4] : 4 ~
+  chord [Bb3, D4, F4, Bb4] : 4
+  chord [Bb3, D4, G4, Bb4] : 4
+}
+pattern pad_verse_b {
+  chord [Ab3, D4, F4, C5] : 4
+  chord [Bb3, D4, F4, Bb4] : 4
+  chord [Bb3, D4, G4, Bb4] : 4
+  chord [C4, Eb4, G4, C5] : 4
+}
+pattern pad_chorus { use pad_a  use pad_chorus_b }
+pattern pad_verse  { use pad_a  use pad_verse_b }
+
+# ---------------------------------------------------------------------
+pattern melody_slot {
+  # +------------------------------------------------------------------+
+  # | MELODY SLOT. Copied verbatim from kangal_irandal.tune lead_3;    |
+  # | origin unverified; NOT claimed to be the song's melody; 32 beats |
+  # | long vs the 64-beat progression, so it covers chorus+verse       |
+  # | halves only.                                                     |
+  # | Replace with a verified transcription.                           |
+  # | Pitches and durations are unchanged; only ornaments were added   |
+  # | at phrase ends and leaps: a scoop into F4, a fall from As4 into  |
+  # | A4, a glide up from F into the phrase-ending G4 with vibrato, a  |
+  # | slide down from D into the phrase-ending C4, a fall from above   |
+  # | into the last D4, and a held final note with wider vibrato.      |
+  # +------------------------------------------------------------------+
+  # Chorus melody line
+  note C4 : 1.0
+  note Ds4 : 1.0
+  note D4 : 0.5
+  note Ds4 : 0.5
+  note F4 : 1.0 bend [0:-1, 0.2:0]
+  note Ds4 : 1.0
+  note D4 : 1.0
+  note C4 : 1.0
+  note Ds4 : 1.0
+  note D4 : 1.0
+  note C4 : 0.5
+  note D4 : 0.5
+  note Ds4 : 1.0
+  note F4 : 1.0
+  note As4 : 1.0 bend [0:0, 0.6:0, 1:-1]
+  note A4 : 1.0
+  note F4 : 1.0
+  note G4 : 1.0 bend [0:-2, 0.3:0] vib 5 0.18 delay 0.3
+
+  # Verse melody line
+  note C4 : 1.0
+  note Ds4 : 1.0
+  note D4 : 0.5
+  note Ds4 : 0.5
+  note F4 : 1.0
+  note Ds4 : 1.0
+  note D4 : 1.0
+  note C4 : 1.0 bend [0:2, 0.25:0]
+  note Ds4 : 1.0
+  note D4 : 1.0
+  note C4 : 0.5
+  note D4 : 0.5
+  note Ds4 : 1.0
+  note D4 : 1.0 bend [0:0.5, 0.3:0]
+  note C4 : 4.0 vib 5 0.2 delay 0.6
+}
+
+# Closing cadence for the outro: the slot's own last three notes
+# (Ds4 D4 C4, same ornaments), placed so the C lands on the final chord.
+pattern melody_tag {
+  note Ds4 : 1.0
+  note D4 : 1.0 bend [0:0.5, 0.3:0]
+  note C4 : 4.0 vib 5 0.2 delay 0.6
+}
+
+# ---------------------------------------------------------------------
+# Sections and song
+# ---------------------------------------------------------------------
+section intro bars 4 {
+  play pad pad_a @ 0.8
+  play keys keys_intro
+  play tabla tihai at bar 4 @ 0.7
+}
+
+section chorus bars 8 {
+  play drums crash_hit
+  play drums chorus_drums
+  play drums crash_hit at bar 5 @ 0.8
+  play drums fill at bar 8 @ 0.85
+  play tabla tabla_chorus @ 0.55
+  play bass bass_chorus
+  play gtr gtr_chorus
+  play keys keys_chorus
+  play pad pad_chorus @ 0.8
+  # The slot is placed where the old file had it (from the start of the
+  # chord sheet); `transpose 12` lifts it an octave clear of the keys.
+  play lead melody_slot transpose 12 @ 0.85
+}
+
+section verse bars 8 {
+  play drums verse_drums
+  play tabla tabla_verse @ 0.8
+  play bass bass_verse @ 0.85
+  play gtr gtr_verse at bar 5 @ 0.75
+  play keys keys_verse @ 0.85
+  play pad pad_verse
+}
+
+section chorus2 bars 8 {
+  play drums crash_hit
+  play drums chorus2_drums
+  play drums crash_hit at bar 5 @ 0.85
+  play drums fill at bar 8
+  play tabla tabla_chorus @ 0.6
+  play bass bass_chorus2
+  play gtr gtr_chorus
+  play keys keys_chorus
+  play pad pad_chorus @ 0.8
+  play lead melody_slot transpose 12 @ 0.85
+}
+
+section outro bars 4 {
+  play drums crash_hit @ 0.7
+  play drums verse_groove repeat 2 @ 0.8
+  play drums outro_hold at bar 3
+  play drums final_hit at bar 4
+  play tabla tabla_outro @ 0.75
+  play bass bass_outro @ 0.85
+  play gtr gtr_outro @ 0.75
+  play keys keys_outro
+  play pad pad_verse_b
+  play lead melody_tag at bar 3.5 transpose 12 @ 0.75     # beat 3 of bar 31
+}
+
+song {
+  intro
+  chorus
+  verse
+  chorus2
+  outro
+}

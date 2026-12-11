@@ -45,6 +45,7 @@ class TokType(Enum):
     STAR = auto()         # *
     ASSIGN = auto()        # =
     AT = auto()             # @  (velocity marker: note C4 : 1/4 @ 0.7)
+    TILDE = auto()          # ~  (tie marker: note C4 : 2 ~)
 
     NEWLINE = auto()
     EOF = auto()
@@ -198,6 +199,7 @@ class Lexer:
                 "=": TokType.ASSIGN,
                 "(": TokType.LPAREN, ")": TokType.RPAREN,
                 "@": TokType.AT,
+                "~": TokType.TILDE,
             }
             if c in single:
                 self._advance()

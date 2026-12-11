@@ -185,5 +185,189 @@ def test_repeat_unrolled_notes_all_present(tmp_path):
     assert len(note_ons) == 3
 
 
+# -- v2 writer: channels, program/CC7/CC10, drums, tempo map, time sig --
+# These build SemanticResult objects directly (contract v2 fields), so
+# they do not depend on the new surface syntax.
+
+from semantic import (SemanticResult, NoteEvent, InstrumentInfo, Track,
+                      TempoPoint, TimeSig)
+from midi_export import MidiExportError, cc7_volume, cc10_pan
+
+
+def _mix_result():
+    """bass (program 34, gain 0.8, pan -0.2), gtr (program 26, pan 0.3),
+    drums (kit, gain 0.9, program 1): a hand-built mix_pan_fx/drums song."""
+    info = {
+        "bass": InstrumentInfo("bass", "square", gain=0.8, pan=-0.2, program=34),
+        "gtr": InstrumentInfo("gtr", "pulse", pan=0.3, program=26),
+        "drums": InstrumentInfo("drums", "kit", gain=0.9, program=1),
+    }
+    hit = lambda name, gm, beat: NoteEvent(None, beat, 0.5, "kit", drum=name, midi_note=gm)
+    notes = {
+        "lo": [NoteEvent(pitch_to_freq("C2"), 0.0, 1.0, "square")],
+        "hi": [NoteEvent(pitch_to_freq("E4"), 0.0, 1.0, "pulse")],
+        "beat": [hit("kick", 36, 0.0), hit("hihat", 42, 0.0), hit("snare", 38, 1.0)],
+    }
+    return SemanticResult(
+        tempo_bpm=120.0, instruments={k: v.waveform for k, v in info.items()},
+        note_events=notes, plays=[("bass", "lo"), ("gtr", "hi"), ("drums", "beat")],
+        instrument_info=info)
+
+
+def _channel_msgs(track, kind):
+    return [m for m in track if m.type == kind]
+
+
+@requires_mido
+def test_v2_program_change_is_program_minus_one(tmp_path):
+    path = str(tmp_path / "out.mid")
+    export_midi(_mix_result(), path)
+    mid = mido.MidiFile(path)
+    progs = [[(m.channel, m.program) for m in _channel_msgs(t, "program_change")]
+             for t in mid.tracks]
+    assert progs == [[(0, 33)], [(1, 25)], [(9, 0)]]
+
+
+@requires_mido
+def test_v2_channels_and_drums_on_channel_9(tmp_path):
+    path = str(tmp_path / "out.mid")
+    export_midi(_mix_result(), path)
+    mid = mido.MidiFile(path)
+    on = lambda t: [(m.channel, m.note) for m in _channel_msgs(t, "note_on")]
+    assert on(mid.tracks[0]) == [(0, 36)]   # C2
+    assert on(mid.tracks[1]) == [(1, 64)]   # E4
+    assert sorted(on(mid.tracks[2])) == [(9, 36), (9, 38), (9, 42)]
+    # drum note-offs after min(duration, 1/4 beat) = 120 ticks
+    tick, offs = 0, []
+    for m in mid.tracks[2]:
+        tick += m.time
+        if m.type == "note_off":
+            offs.append((m.note, tick))
+    assert sorted(offs) == [(36, 120), (38, 600), (42, 120)]
+
+
+@requires_mido
+def test_v2_cc7_cc10_match_formulas(tmp_path):
+    path = str(tmp_path / "out.mid")
+    export_midi(_mix_result(), path)
+    mid = mido.MidiFile(path)
+    cc = [{m.control: m.value for m in _channel_msgs(t, "control_change")} for t in mid.tracks]
+    assert cc[0] == {7: round(100 * 0.8), 10: round(64 + 63.5 * -0.2)}   # 80, 51
+    assert cc[1] == {10: round(64 + 63.5 * 0.3)}                         # 83; gain unset: no CC7
+    assert cc[2] == {7: 90}
+    assert cc7_volume(2.0) == 127 and cc7_volume(0.0) == 0
+    assert cc10_pan(-1.0) == 0 and cc10_pan(1.0) == 127 and cc10_pan(0.0) == 64
+
+
+@requires_mido
+def test_v2_track_names_present(tmp_path):
+    path = str(tmp_path / "out.mid")
+    export_midi(_mix_result(), path)
+    mid = mido.MidiFile(path)
+    assert [t.name for t in mid.tracks] == ["bass", "gtr", "drums"]
+
+
+@requires_mido
+def test_v2_legacy_program_has_no_program_or_cc(tmp_path):
+    src = "instrument lead = sine\npattern m { note C4 : 1/4 }\nplay lead m\n"
+    path = str(tmp_path / "out.mid")
+    export_midi(analyze(parse(src)), path)
+    mid = mido.MidiFile(path)
+    kinds = {m.type for m in mid.tracks[0]}
+    assert "program_change" not in kinds and "control_change" not in kinds
+    ts = [m for m in mid.tracks[0] if m.type == "time_signature"]
+    assert [(m.numerator, m.denominator) for m in ts] == [(4, 4)]   # the 4/4 default
+
+
+@requires_mido
+def test_v2_tempo_map_and_time_signatures(tmp_path):
+    lead = InstrumentInfo("lead", "sine")
+    result = SemanticResult(
+        tempo_bpm=120.0, instruments={"lead": "sine"},
+        note_events={"m": [NoteEvent(pitch_to_freq("C4"), 0.0, 1.0, "sine")]},
+        plays=[("lead", "m")], instrument_info={"lead": lead},
+        tempo_map=[TempoPoint(0.0, 120.0, 0.0), TempoPoint(4.0, 60.0, 2.0)],
+        time_sigs=[TimeSig(0.0, 1, 3, 4), TimeSig(6.0, 3, 6, 8)])
+    path = str(tmp_path / "out.mid")
+    export_midi(result, path)
+    mid = mido.MidiFile(path)
+    tick, tempos, sigs = 0, [], []
+    for m in mid.tracks[0]:
+        tick += m.time
+        if m.type == "set_tempo":
+            tempos.append((tick, round(mido.tempo2bpm(m.tempo), 6)))
+        elif m.type == "time_signature":
+            sigs.append((tick, m.numerator, m.denominator))
+    assert tempos == [(0, 120.0), (1920, 60.0)]
+    assert sigs == [(0, 3, 4), (2880, 6, 8)]
+
+
+@requires_mido
+def test_v2_scheduled_track_uses_absolute_beats(tmp_path):
+    ev = NoteEvent(pitch_to_freq("G4"), 4.0, 1.0, "sine", midi_note=67, start_sec=2.0,
+                   dur_sec=0.5, instrument="lead", track=0)
+    result = SemanticResult(
+        tempo_bpm=120.0, instruments={"lead": "sine"}, note_events={}, plays=[],
+        tracks=[Track(0, "lead", "m", 4.0, 0, [ev])])
+    path = str(tmp_path / "out.mid")
+    export_midi(result, path)
+    mid = mido.MidiFile(path)
+    tick, ons = 0, []
+    for m in mid.tracks[0]:
+        tick += m.time
+        if m.type == "note_on":
+            ons.append((m.note, tick))
+    assert ons == [(67, 1920)]
+
+
+@requires_mido
+def test_v2_unplayed_instrument_takes_no_channel(tmp_path):
+    src = ("instrument unused = sine\ninstrument lead = sine\n"
+           "pattern m { note C4 : 1/4 }\nplay lead m\n")
+    path = str(tmp_path / "out.mid")
+    export_midi(analyze(parse(src)), path)
+    mid = mido.MidiFile(path)
+    assert {m.channel for m in mid.tracks[0] if m.type == "note_on"} == {0}
+
+
+def test_v2_more_than_15_melodic_instruments_errors(tmp_path):
+    src = "".join(f"instrument i{k} = sine\n" for k in range(16))
+    src += "pattern m { note C4 : 1/4 }\n" + "".join(f"play i{k} m\n" for k in range(16))
+    with pytest.raises(MidiExportError, match="at most 15"):
+        export_midi(analyze(parse(src)), str(tmp_path / "out.mid"))
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
+
+# -- review regressions: values the MIDI meta events cannot hold --
+
+def test_export_rejects_time_numerator_over_255(tmp_path):
+    result = analyze(parse("time 300/4\ninstrument a = sine\npattern p { note C4 : 1 }\nplay a p\n"))
+    with pytest.raises(MidiExportError, match="numerator"):
+        export_midi(result, str(tmp_path / "x.mid"))
+
+
+def test_export_rejects_tempo_below_midi_range(tmp_path):
+    result = analyze(parse("tempo 120\ntempo 3 at 4\ninstrument a = sine\n"
+                           "pattern p { note C4 : 8 }\nplay a p\n"))
+    with pytest.raises(MidiExportError, match="tempo 3 bpm"):
+        export_midi(result, str(tmp_path / "x.mid"))
+    assert not (tmp_path / "x.mid").exists()   # nothing half-written
+
+
+def test_export_rejects_kits_with_different_programs(tmp_path):
+    src = ("instrument d = kit program 1\ninstrument e = kit program 26\n"
+           "pattern h { hit kick : 1 }\nplay d h\nplay e h\n")
+    with pytest.raises(MidiExportError, match="different programs"):
+        export_midi(analyze(parse(src)), str(tmp_path / "x.mid"))
+
+
+@requires_mido
+def test_export_allows_kits_with_same_program(tmp_path):
+    src = ("instrument d = kit program 26\ninstrument e = kit program 26\n"
+           "pattern h { hit kick : 1 }\nplay d h\nplay e h\n")
+    export_midi(analyze(parse(src)), str(tmp_path / "x.mid"))
+    mid = mido.MidiFile(str(tmp_path / "x.mid"))
+    assert {(m.channel, m.program) for t in mid.tracks for m in t
+            if m.type == "program_change"} == {(9, 25)}

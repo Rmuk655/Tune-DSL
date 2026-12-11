@@ -1,0 +1,18 @@
+# Feature demo: time signatures. Two bars of 4/4, then a waltz in 3/4;
+# `at bar` counts bars of the signature in force.
+tempo 100
+time 4/4
+time 3/4 at bar 3
+
+instrument keys = sine
+instrument bass = triangle
+
+pattern four { chord [C4, E4, G4] : 4 }
+pattern waltz {
+  note F2 : 1
+  chord [A3, C4, F4] : 1 @ 0.6
+  chord [A3, C4, F4] : 1 @ 0.6
+}
+
+play keys four repeat 2
+play bass waltz at bar 3 repeat 4

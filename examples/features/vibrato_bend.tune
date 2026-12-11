@@ -1,0 +1,32 @@
+# Feature demo: vibrato and bend (gamaka) curves.
+# vib <rate Hz> <depth semitones> [delay <sec>] on a note or as an
+# instrument default; bend [t:s, ...] moves the pitch along a
+# piecewise-linear curve (t = fraction of the note, s = semitones);
+# `bend +2` is short for bend [0:0, 1:2].
+tempo 84
+
+instrument flute = sine envelope 0.04 0.2 vibrato 5.5 0.18 delay 0.25 pan -0.2
+instrument veena = triangle envelope 0.01 0.3 gain 0.8 pan 0.25
+instrument drone = saw gain 0.25
+
+pattern line {
+  note E4 : 1  note G4 : 1/2  note A4 : 1/2
+  note B4 : 2 vib 6 0.3 delay 0.3
+  note A4 : 1 bend [0:-1, 0.25:0, 1:0]
+  note G4 : 1/2  note E4 : 1/2 bend +2
+  note D4 : 2 vib 0 0
+}
+
+pattern gamaka {
+  rest : 1
+  note B3 : 1 bend [0:0, 0.3:1, 0.6:0, 1:1]
+  note A3 : 1 bend [0:2, 0.4:0]
+  note G3 : 1 bend -2
+  note E3 : 4 vib 4 0.25 delay 0.5
+}
+
+pattern pad { note E2 : 8 }
+
+play flute line
+play veena gamaka
+play drone pad

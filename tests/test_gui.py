@@ -148,5 +148,58 @@ def test_unknown_backend_falls_back_gracefully(client):
     assert data["ok"] is True
 
 
+def _have_sf2():
+    try:
+        import tinysoundfont  # noqa: F401
+        from sf2_render import find_default_soundfont
+    except ImportError:
+        return False
+    return find_default_soundfont() is not None
+
+
+def test_index_page_has_renderer_select_and_wider_upload(client):
+    r = client.get("/")
+    assert b'id="rendererSelect"' in r.data
+    assert b'value="sf2"' in r.data
+    assert b'accept=".wav,.flac,.ogg,.mp3"' in r.data
+
+
+@pytest.mark.skipif(not _have_sf2(), reason="sf2 extras not installed (requirements-sf2.txt)")
+def test_compile_sf2_renderer_returns_stereo_wav(client):
+    src = "instrument lead = sine\npattern m { note C4 : 1/4 }\nplay lead m\n"
+    r = client.post("/api/compile", json={"source": src, "backend": "python", "renderer": "sf2"})
+    assert r.status_code == 200, r.data
+    data = json.loads(r.data)
+    assert data["ok"] is True and data["renderer"] == "sf2"
+    audio_resp = client.get(data["audio_url"])
+    with wave.open(io.BytesIO(audio_resp.data), "rb") as w:
+        assert w.getnchannels() == 2
+        assert w.getnframes() > 0
+
+
+def test_compile_sf2_renderer_rejects_cpp_backend(client):
+    src = "instrument lead = sine\npattern m { note C4 : 1/4 }\nplay lead m\n"
+    r = client.post("/api/compile", json={"source": src, "backend": "cpp", "renderer": "sf2"})
+    assert r.status_code == 400
+    assert json.loads(r.data)["ok"] is False
+
+
+def test_export_midi_reports_too_many_instruments(client):
+    src = "".join(f"instrument i{k} = sine\n" for k in range(16))
+    src += "pattern m { note C4 : 1/4 }\n" + "".join(f"play i{k} m\n" for k in range(16))
+    r = client.post("/api/export-midi", json={"source": src})
+    assert r.status_code == 400
+    assert "at most 15" in json.loads(r.data)["error"]
+
+
+def test_export_midi_uses_v2_writer(client):
+    mido = pytest.importorskip("mido")
+    src = "instrument lead = sine\npattern m { note C4 : 1/4 }\nplay lead m\n"
+    data = json.loads(client.post("/api/export-midi", json={"source": src}).data)
+    mid = mido.MidiFile(file=io.BytesIO(client.get(data["midi_url"]).data))
+    assert mid.tracks[0].name == "lead"
+    assert any(m.type == "time_signature" for m in mid.tracks[0])
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

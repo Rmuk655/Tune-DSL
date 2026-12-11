@@ -13,15 +13,19 @@ to do reasonably on a single hummed/whistled/plucked melodic line, and
 to do poorly on chords, dense polyphonic mixes, or heavily percussive
 audio -- it has no way to separate simultaneous pitches, and will
 report whichever one pitch dominates each analysis frame.
+
+For polyphonic audio use src/transcribe_poly.py (transcribe_audio.py's
+default); this module is its `--method mono` / `--legacy` path. The
+tempo now comes from transcribe_poly's beat tracker.
 """
 
 import numpy as np
 
-from audio_io import load_wav_mono
+from audio_io import load_audio
 from pitch import freq_to_pitch_name
 
-MIN_FREQ_HZ = 70.0    # ~D2 -- below this is almost certainly not a sung/played pitch
-MAX_FREQ_HZ = 1200.0  # ~D6
+MIN_FREQ_HZ = 40.0    # ~E1 -- low bass strings
+MAX_FREQ_HZ = 2000.0  # ~B6
 
 # Candidate note durations, in beats, that a detected note's raw duration
 # is snapped to -- keeps generated source readable (see
@@ -46,19 +50,29 @@ def _detect_pitch_autocorrelation(frame: np.ndarray, sample_rate: int):
     corr = corr[len(corr) // 2:]
     corr /= corr[0] + 1e-12
 
-    min_lag = int(sample_rate / MAX_FREQ_HZ)
-    max_lag = min(int(sample_rate / MIN_FREQ_HZ), len(corr) - 1)
+    min_lag = max(1, int(sample_rate / MAX_FREQ_HZ))
+    max_lag = min(int(sample_rate / MIN_FREQ_HZ), len(corr) - 2)
     if max_lag <= min_lag:
         return None
 
-    search = corr[min_lag:max_lag]
-    peak_idx = int(np.argmax(search))
-    peak_val = search[peak_idx]
-    if peak_val < 0.3:  # not periodic enough to call it a pitch
+    # Only true local maxima count: a maximum sitting on the edge of the
+    # search window is the window clipping a slope (the old argmax picked
+    # min_lag itself -> the spurious 1225 Hz "Ds6"), not a period.
+    lags = np.arange(min_lag, max_lag + 1)
+    is_peak = (corr[lags] > corr[lags - 1]) & (corr[lags] >= corr[lags + 1])
+    peaks = lags[is_peak]
+    if len(peaks) == 0:
         return None
-
-    lag = min_lag + peak_idx
-    return sample_rate / lag
+    best_val = corr[peaks].max()
+    if best_val < 0.3:  # not periodic enough to call it a pitch
+        return None
+    # the shortest lag that is nearly as strong as the best one: multiples
+    # of the true period correlate almost as well (octave-down errors)
+    lag = int(peaks[np.argmax(corr[peaks] >= 0.9 * best_val)])
+    a, b, c = corr[lag - 1], corr[lag], corr[lag + 1]
+    den = a - 2 * b + c
+    frac = 0.5 * (a - c) / den if den != 0 else 0.0  # parabolic interpolation
+    return sample_rate / (lag + frac)
 
 
 def _spectral_flux_onsets(samples: np.ndarray, sample_rate: int, frame_size: int, hop: int):
@@ -118,14 +132,54 @@ def _estimate_tempo(segment_lengths_sec, default_bpm=100.0):
     median_len = float(np.median(lengths))
     # assume the median segment is roughly a quarter note
     bpm = 60.0 / median_len
-    bpm = max(40.0, min(240.0, bpm))
+    # fold octaves into 60-180 instead of clamping (the old 240 clamp made
+    # every run of fast notes come out as "tempo 240")
+    while bpm > 180.0:
+        bpm /= 2.0
+    while bpm < 60.0:
+        bpm *= 2.0
     return round(bpm / 5.0) * 5.0
+
+
+def _segment_pitch(chunk: np.ndarray, sample_rate: int, peak: float):
+    """(median F0 in Hz or None for a rest/unpitched segment, rms)."""
+    rms = float(np.sqrt((chunk ** 2).mean())) if len(chunk) else 0.0
+    if rms < peak * 0.03:  # effectively silent -> rest
+        return None, rms
+    # sample pitch at a few points across the segment and take the
+    # median -- more robust than one frame, still monophonic-only
+    frame_size = min(2048, len(chunk))
+    if frame_size < 256:
+        return None, rms
+    probe_points = np.linspace(0, max(0, len(chunk) - frame_size), num=3, dtype=int)
+    freqs = []
+    for p in probe_points:
+        f = _detect_pitch_autocorrelation(chunk[p:p + frame_size], sample_rate)
+        if f is not None:
+            freqs.append(f)
+    return (float(np.median(freqs)) if freqs else None), rms
+
+
+def _track_tempo(samples: np.ndarray, sample_rate: int):
+    """Tempo from transcribe_poly's beat tracker (octave-corrected, 60-180
+    bpm), rounded to a whole bpm; None if the audio has no usable onsets."""
+    import transcribe_poly  # local import: transcribe_poly imports this module
+    try:
+        env, _low = transcribe_poly.onset_envelope(samples, sample_rate)
+        bpm = transcribe_poly.estimate_tempo(env)
+        beats = transcribe_poly.track_beats(env, bpm)
+        fit = transcribe_poly._fit_tempo(beats / transcribe_poly.ONSET_FPS)
+        if fit and abs(fit / bpm - 1.0) < 0.1:
+            bpm = fit
+    except transcribe_poly.TranscribeError:
+        return None
+    return float(round(bpm))
 
 
 def transcribe_to_events(path: str, tempo_bpm: float = None, waveform: str = "sine"):
     """Core transcription. Returns (tempo_bpm, [(pitch_name_or_None, duration_beats, velocity), ...]).
     pitch_name is None for a rest."""
-    samples, sample_rate = load_wav_mono(path)
+    samples, sample_rate = load_audio(path)
     if len(samples) < sample_rate // 10:
         raise TranscribeError("audio is too short to transcribe (need at least ~0.1s)")
 
@@ -136,32 +190,17 @@ def transcribe_to_events(path: str, tempo_bpm: float = None, waveform: str = "si
     for start, end in segments:
         chunk = samples[start:end]
         duration_sec = (end - start) / sample_rate
-        rms = np.sqrt((chunk ** 2).mean()) if len(chunk) else 0.0
-        velocity = min(1.0, rms / (peak * 0.5))
-
-        if rms < peak * 0.03:  # effectively silent -> rest
+        freq, rms = _segment_pitch(chunk, sample_rate, peak)
+        if freq is None:
             raw_events.append((None, duration_sec, 0.0))
             continue
-
-        # sample pitch at a few points across the segment and take the
-        # median -- more robust than one frame, still monophonic-only
-        frame_size = min(2048, len(chunk))
-        if frame_size < 256:
-            raw_events.append((None, duration_sec, 0.0))
-            continue
-        probe_points = np.linspace(0, max(0, len(chunk) - frame_size), num=3, dtype=int)
-        freqs = []
-        for p in probe_points:
-            f = _detect_pitch_autocorrelation(chunk[p:p + frame_size], sample_rate)
-            if f is not None:
-                freqs.append(f)
-        if not freqs:
-            raw_events.append((None, duration_sec, 0.0))
-            continue
-        raw_events.append((float(np.median(freqs)), duration_sec, velocity))
+        raw_events.append((freq, duration_sec, min(1.0, rms / (peak * 0.5))))
 
     if tempo_bpm is None:
-        tempo_bpm = _estimate_tempo([dur for _, dur, _ in raw_events])
+        # beat tracker first; the old median-segment guess (which clamped
+        # at 240 bpm for fast notes) is only the fallback now
+        tempo_bpm = _track_tempo(samples, sample_rate) or _estimate_tempo(
+            [dur for _, dur, _ in raw_events])
 
     events = []
     for freq, duration_sec, velocity in raw_events:

@@ -1,0 +1,23 @@
+# Feature demo: humanize. Each sounding note and drum hit gets a small
+# seeded jitter: start time within +-timing, velocity within +-velocity
+# (relative). The same seed always renders the same performance; notes
+# never start before 0 or before a note written earlier.
+tempo 96
+
+humanize timing 8 ms velocity 0.08 seed 7
+humanize timing 4 ms velocity 0.12 seed 11 on drums
+
+instrument keys = triangle envelope 0.005 0.15 pan -0.3
+instrument bass = saw gain 0.5
+instrument drums = kit pan 0.2
+
+pattern comp { chord [C4, E4, G4] : 1/2  rest : 1/2  chord [A3, C4, E4] : 1/2  rest : 1/2 }
+pattern walk { note C2 : 1  note E2 : 1/2  note G2 : 1/2 }
+pattern beat {
+  hit [kick, hihat] : 1/2  hit hihat : 1/2
+  hit [snare, hihat] : 1/2  hit hihat : 1/2
+}
+
+play keys comp repeat 4
+play bass walk repeat 4
+play drums beat repeat 4

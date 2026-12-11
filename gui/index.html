@@ -214,6 +214,13 @@
         </div>
       </div>
       <div class="field" style="padding-top: 0;">
+        <label for="rendererSelect">Renderer (Python backend)</label>
+        <select id="rendererSelect" style="width: 100%; padding: 4px 8px; font-size: 12px;">
+          <option value="synth">Synth (built-in waveforms)</option>
+          <option value="sf2">SoundFont (General MIDI programs)</option>
+        </select>
+      </div>
+      <div class="field" style="padding-top: 0;">
         <button class="btn btn-primary" id="compileBtn">▶ Compile &amp; Play</button>
       </div>
       <div class="field" style="padding-top: 0;">
@@ -234,8 +241,8 @@
     <div class="panel">
       <div class="panel-header"><span>Reference &amp; Compare</span></div>
       <div class="field">
-        <label>Upload a reference WAV (e.g. a hummed/recorded melody)</label>
-        <input type="file" id="referenceFile" accept="audio/wav,.wav" style="width:100%; font-size: 12px;">
+        <label>Upload reference audio (e.g. a hummed/recorded melody)</label>
+        <input type="file" id="referenceFile" accept=".wav,.flac,.ogg,.mp3" style="width:100%; font-size: 12px;">
       </div>
       <div class="field" style="padding-top: 0; display:flex; gap:8px;">
         <button class="btn btn-secondary" id="transcribeBtn" style="flex:1;">🎼 Transcribe to Tune</button>
@@ -319,7 +326,8 @@ async function compileAndPlay() {
     const resp = await fetch('/api/compile', {
       method: 'POST',
       headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({source: cm.getValue(), backend}),
+      body: JSON.stringify({source: cm.getValue(), backend,
+                            renderer: document.getElementById('rendererSelect').value}),
     });
     const data = await resp.json();
 
@@ -331,7 +339,8 @@ async function compileAndPlay() {
     if (data.warning) {
       setStatus(data.warning, 'warning');
     } else {
-      setStatus('✓ Compiled successfully (' + backend + ' backend)', 'ok');
+      const how = data.renderer === 'sf2' ? 'SoundFont renderer' : backend + ' backend';
+      setStatus('✓ Compiled successfully (' + how + ')', 'ok');
     }
 
     document.getElementById('statTempo').textContent = Math.round(data.tempo) + ' bpm';

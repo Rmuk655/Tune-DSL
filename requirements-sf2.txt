@@ -1,0 +1,9 @@
+# Optional: SoundFont renderer (tune.py --renderer sf2, src/sf2_render.py).
+#   pip install -r requirements-sf2.txt
+#   pip install --no-deps tinysoundfont==0.3.7
+# tinysoundfont must be installed separately with --no-deps (pip has no per-line
+# --no-deps): its declared pyaudio dependency is sdist-only and is needed only
+# for realtime playback (Synth.start), which Tune does not use.
+# pretty_midi only carries the default soundfont (TimGM6mb.sf2); a system
+# /usr/share/sounds/sf2/FluidR3_GM.sf2 (apt: fluid-soundfont-gm) is preferred when present.
+pretty_midi>=0.2.10

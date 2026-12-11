@@ -1,5 +1,6 @@
 # Python
 venv/
+.venv/
 __pycache__/
 *.pyc
 .pytest_cache/
@@ -7,6 +8,10 @@ __pycache__/
 # Generated audio/images (scratch outputs in the project root)
 /*.wav
 /*.png
+build/
+
+# Local input recordings (never committed)
+song_inputs/
 .claude/
 .graphify/
 graphify-out/
@@ -14,3 +19,8 @@ graphify-out/
 .tools/
 
 diff.png
+soundfonts/
+
+# Downloaded audio samples (setup.sh; CC-BY data, never committed)
+samples/
+models/

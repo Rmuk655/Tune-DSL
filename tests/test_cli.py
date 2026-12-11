@@ -109,6 +109,118 @@ def test_cli_export_midi(tmp_path):
     assert midi_out.read_bytes()[:4] == b"MThd"
 
 
+SONG = "instrument lead = sine\npattern m { note C4 : 1/4 }\nplay lead m\n"
+
+
+def _have_sf2():
+    sys.path.insert(0, os.path.join(ROOT, "src"))
+    try:
+        import tinysoundfont  # noqa: F401
+        from sf2_render import find_default_soundfont
+    except ImportError:
+        return False
+    return find_default_soundfont() is not None
+
+
+def _wav_channels(path):
+    import wave
+    with wave.open(str(path), "rb") as w:
+        return w.getnchannels()
+
+
+def test_cli_renderer_sf2_default_soundfont(tmp_path):
+    import pytest
+    if not _have_sf2():
+        pytest.skip("sf2 extras not installed (requirements-sf2.txt)")
+    src = tmp_path / "song.tune"
+    src.write_text(SONG)
+    out = tmp_path / "song.wav"
+    result = run_cli(str(src), "-o", str(out), "--renderer", "sf2")
+    assert result.returncode == 0, result.stderr
+    assert _wav_channels(out) == 2
+    assert "stereo" in result.stdout
+
+
+def test_cli_missing_soundfont_errors_cleanly(tmp_path):
+    src = tmp_path / "song.tune"
+    src.write_text(SONG)
+    result = run_cli(str(src), "-o", str(tmp_path / "x.wav"), "--soundfont", "/nonexistent.sf2")
+    assert result.returncode == 1
+    assert "soundfont not found: /nonexistent.sf2" in result.stderr
+    assert not (tmp_path / "x.wav").exists()
+
+
+def test_cli_sf2_without_tinysoundfont_gives_install_hint(tmp_path):
+    # a shadowing tinysoundfont module that fails to import, as if absent
+    blocker = tmp_path / "block"
+    blocker.mkdir()
+    (blocker / "tinysoundfont.py").write_text("raise ImportError('blocked for this test')\n")
+    src = tmp_path / "song.tune"
+    src.write_text(SONG)
+    env = dict(os.environ, PYTHONPATH=str(blocker))
+    result = subprocess.run(
+        [sys.executable, os.path.join(ROOT, "tune.py"), str(src), "-o", str(tmp_path / "x.wav"),
+         "--renderer", "sf2"], capture_output=True, text=True, cwd=ROOT, env=env)
+    assert result.returncode == 1
+    assert "pip install -r requirements-sf2.txt" in result.stderr
+    assert "--no-deps" in result.stderr
+
+
+def test_cli_stereo_flag_writes_two_channels(tmp_path):
+    src = tmp_path / "song.tune"
+    src.write_text(SONG)
+    out = tmp_path / "song.wav"
+    result = run_cli(str(src), "-o", str(out), "--stereo")
+    assert result.returncode == 0, result.stderr
+    assert _wav_channels(out) == 2
+
+
+def test_cli_default_output_stays_mono(tmp_path):
+    src = tmp_path / "song.tune"
+    src.write_text(SONG)
+    out = tmp_path / "song.wav"
+    result = run_cli(str(src), "-o", str(out))
+    assert result.returncode == 0, result.stderr
+    assert _wav_channels(out) == 1
+
+
+def test_cli_sf2_needs_python_backend(tmp_path):
+    src = tmp_path / "song.tune"
+    src.write_text(SONG)
+    result = run_cli(str(src), "-o", str(tmp_path / "x.wav"), "--renderer", "sf2", "--backend", "cpp")
+    assert result.returncode == 1
+    assert "--backend python" in result.stderr
+
+
 if __name__ == "__main__":
     import pytest
     raise SystemExit(pytest.main([__file__, "-v"]))
+
+def test_export_midi_unwritable_tempo_exits_cleanly(tmp_path):
+    # review regression: a tempo below the MIDI tempo-meta range used to
+    # escape as an OverflowError traceback after the WAV was written
+    src = tmp_path / "slow.tune"
+    src.write_text("tempo 120\ntempo 3 at 4\ninstrument a = sine\n"
+                   "pattern p { note C4 : 8 }\nplay a p\n")
+    result = run_cli(str(src), "-o", str(tmp_path / "x.wav"),
+                     "--export-midi", str(tmp_path / "x.mid"))
+    assert result.returncode == 1
+    assert "Traceback" not in result.stderr and "tempo 3 bpm" in result.stderr
+
+
+def test_cli_stereo_flag_on_compiled_backends(tmp_path):
+    """--stereo now works on every backend (C++/MLIR render stereo too)."""
+    import shutil, wave
+    src = tmp_path / "s.tune"
+    src.write_text("instrument lead = sine\npattern m { note C4 : 1/4 }\nplay lead m\n")
+    backends = []
+    if shutil.which("g++"):
+        backends.append("cpp")
+    if shutil.which("mlir-opt-21") or shutil.which("mlir-opt"):
+        backends.append("mlir")
+    for backend in backends:
+        out = tmp_path / f"s_{backend}.wav"
+        result = run_cli(str(src), "-o", str(out), "--stereo", "--backend", backend)
+        assert result.returncode == 0, result.stderr
+        with wave.open(str(out)) as w:
+            assert w.getnchannels() == 2

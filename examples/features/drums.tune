@@ -1,0 +1,26 @@
+# Feature demo: a `kit` instrument playing `hit` patterns.
+# kit, pan and per-instrument effects need --backend python.
+tempo 100
+
+instrument drums = kit program 1
+
+pattern beat {
+  repeat 2 {
+    hit [kick, hihat] : 1/2
+    hit hihat : 1/2
+    hit [snare, hihat] : 1/2 @ 0.9
+    hit hihat : 1/2
+  }
+}
+
+pattern fill {
+  hit [kick, crash] : 1
+  hit hitom : 1/2
+  hit midtom : 1/2
+  hit lowtom : 1/2
+  hit [openhat, kick] : 1/2
+  hit clap : 1
+}
+
+play drums beat repeat 2
+play drums fill at bar 3

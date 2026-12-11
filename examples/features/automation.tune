@@ -1,0 +1,55 @@
+# Feature demo: volume automation, fades and send buses.
+# `automate volume` draws a level curve (linear in dB between points,
+# linear in amplitude next to -inf); `fade in/out` are shorthands.
+# `bus` declares a send/return bus with its own effects, and `send`
+# feeds an instrument into it (post-fader unless `pre`).
+tempo 100
+
+instrument drums = kit program 1
+instrument bass  = saw envelope 0.005 0.08 gain 0.8 program 39
+instrument keys  = pulse gain 0.45 pan -0.4 program 5
+instrument lead  = triangle envelope 0.01 0.2 gain 0.4 pan 0.3 program 81
+
+# a reverb return and a dotted-eighth echo, shared by two instruments
+bus room = reverb 1.8 1.0
+effect lowpass 4000 on room
+bus echo = delay 0.45 0.35
+send keys to room -8 dB
+send lead to room -10 dB
+send lead to echo -12 dB pre
+
+# keys swell in over the first two bars, dip under the lead in bar 5
+automate volume [bar 1: -inf, bar 3: 0 dB, bar 5: 0 dB, bar 5.5: -6 dB,
+                 bar 7: -6 dB, bar 7.5: 0 dB] on keys
+fade in 4 beats at bar 3 on lead
+
+eq highpass 35 on bass
+compress threshold -20 ratio 4 attack 5 ms release 120 ms on bass
+
+master pop
+fade out 2 bars
+
+pattern beat {
+  repeat 2 {
+    hit [kick, hihat] : 1/2
+    hit hihat : 1/2
+    hit [snare, hihat] : 1/2 @ 0.9
+    hit hihat : 1/2
+  }
+}
+pattern roots { note C2 : 1  note C2 : 1  note A1 : 1  note A1 : 1  note F1 : 1  note F1 : 1  note G1 : 1  note G1 : 1 }
+pattern stabs { chord [E4, G4, C5] : 2  chord [E4, A4, C5] : 2  chord [F4, A4, C5] : 2  chord [D4, G4, B4] : 2 }
+pattern tune { note E5 : 1  note G5 : 1/2  note A5 : 1/2  note G5 : 1  note E5 : 1  note D5 : 2  note C5 : 2 }
+
+section a bars 2 {
+  play drums beat
+  play bass roots
+  play keys stabs
+}
+section b bars 2 {
+  play drums beat
+  play bass roots
+  play keys stabs
+  play lead tune
+}
+song { a  b  b  a }

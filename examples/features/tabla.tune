@@ -1,0 +1,39 @@
+# Feature demo: tabla strokes on a `kit`, tuned with `tune`.
+# Teentaal theka, 16 matras in four vibhags of four:
+#   dha dhin dhin dha | dha dhin dhin dha | dha tin tin na | na dhin dhin dha
+# The third vibhag (khali) drops the bayan: tin and na have no bass
+# stroke. One matra is half a beat, so one cycle is 8 beats (2 bars).
+tempo 84
+
+# The dayan (treble drum) rings at D4; the bayan sits 0.4x below it.
+instrument tabla = kit tune D4 program 1
+
+pattern theka {
+  hit dha : 1/2 @ 1.0
+  hit dhin : 1/2 @ 0.8
+  hit dhin : 1/2 @ 0.8
+  hit dha : 1/2 @ 0.85
+
+  hit dha : 1/2 @ 0.9
+  hit dhin : 1/2 @ 0.8
+  hit dhin : 1/2 @ 0.8
+  hit dha : 1/2 @ 0.85
+
+  hit dha : 1/2 @ 0.9
+  hit tin : 1/2 @ 0.75
+  hit tin : 1/2 @ 0.75
+  hit na : 1/2 @ 0.8
+
+  hit na : 1/2 @ 0.85
+  hit dhin : 1/2 @ 0.8
+  hit dhin : 1/2 @ 0.8
+  hit dha : 1/2 @ 0.85
+}
+
+# Back on sam (matra 1) to close.
+pattern sam {
+  hit [dha, ge] : 2
+}
+
+play tabla theka repeat 4
+play tabla sam at bar 9

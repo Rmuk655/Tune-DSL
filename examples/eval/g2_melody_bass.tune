@@ -1,0 +1,61 @@
+# Transcription eval g2: melody + bass, 90 bpm, 8 bars.
+# Original tune written for the eval suite (eval_transcription.py).
+# eval-stems: melody=lead bass=bass
+tempo 90
+time 4/4
+
+instrument lead = square program 72
+instrument bass = saw program 34
+
+pattern tune {
+  note G4 : 1
+  note E4 : 1/2
+  note F4 : 1/2
+  note G4 : 1
+  note C5 : 1
+  note A4 : 1
+  note C5 : 1/2
+  note B4 : 1/2
+  note A4 : 1
+  note E4 : 1
+  note F4 : 1
+  note A4 : 1
+  note C5 : 1
+  note A4 : 1
+  note G4 : 2
+  note B4 : 1
+  note D5 : 1
+  note C5 : 1/2
+  note B4 : 1/2
+  note A4 : 1
+  note G4 : 1
+  note E4 : 1
+  note C5 : 1
+  note B4 : 1
+  note A4 : 1/2
+  note G4 : 1/2
+  note E4 : 1
+  note F4 : 1/2
+  note G4 : 1/2
+  note A4 : 1
+  note D5 : 1
+  note C5 : 1/2
+  note B4 : 1/2
+  note C5 : 4
+}
+
+pattern roots {
+  repeat 2 {
+    note C3 : 2 @ 0.8
+    note G2 : 2 @ 0.8
+    note A2 : 2 @ 0.8
+    note E2 : 2 @ 0.8
+    note F2 : 2 @ 0.8
+    note C3 : 2 @ 0.8
+    note G2 : 2 @ 0.8
+    note G2 : 2 @ 0.8
+  }
+}
+
+play lead tune
+play bass roots

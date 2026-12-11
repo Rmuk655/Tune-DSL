@@ -70,6 +70,23 @@ ever matters more than throughput for some future use case, compiling
 with `-fno-math-errno` alone (instead of `-ffast-math`) is documented
 as the alternative — at the cost of losing auto-vectorization.
 
+**Update (2026-12-11).** The tradeoff is gone. Every program now goes
+through the one renderer (`generate_cpp`, formerly the full renderer
+`_generate_cpp_full`); the old single-buffer template and its
+one-sample waveform-edge flips (single-sample diffs of up to ~34587 LSB
+on `examples/eval/g2_melody_bass.tune`, `g6_riff_tempos.tune`,
+`g7_tempo_change.tune`) were removed. `-ffast-math` stays on the
+command line, but only so that glibc declares its SIMD `sin` (libmvec)
+and the sine note loop vectorizes. The note loop opts out of the
+unsafe-math rewrites and FMA contraction with a GCC `optimize`
+attribute (`no-unsafe-math-optimizations`, `fp-contract=off`, plus
+`no-trapping-math` and `no-math-errno`, which keep it vectorizable),
+and the rest of the program is compiled under `no-fast-math`. Checked
+with `g++ -O3 -march=native -fopt-info-vec-optimized`: the note loop
+vectorizes with 32-byte (AVX2) vectors for every waveform, the sine
+loop through `_ZGVdN4v_sin`. Output matches the Python backend at
+0 LSB on every bundled example, with or without `-ffast-math`.
+
 ---
 
 ## ARCH-003 — `std::fmod` avoided for phase wrapping
@@ -121,6 +138,15 @@ in practice, tracked explicitly as a known gap rather than a silent one
 — see
 [../language/05_LANGUAGE_EVOLUTION.md §5.4](../language/05_LANGUAGE_EVOLUTION.md#54-known-backend-asymmetry-not-a-language-boundary).
 
+**Superseded (2026-12-11).** The gap is closed: the C++ and MLIR
+backends now render `slide` and per-instrument `envelope` (and every
+other feature the Python backend renders), so the error path described
+here is no longer reached. In C++ such programs go through the full
+renderer `_generate_cpp_full`; in MLIR the legacy single-buffer path
+renders them within 1 LSB of the reference. The principle stands for
+any future backend gap: fail loudly rather than drop a feature. See
+ARCH-011.
+
 ---
 
 ## ARCH-005 — One flattened event list per pattern *name*, not per (instrument, pattern) pair
@@ -148,6 +174,13 @@ waveform/envelope for `melody`. This is a known, documented sharp edge
 [../ProjectMgmt/09_CONCLUSIONS_LESSONS_LEARNED.md §9.3](../ProjectMgmt/09_CONCLUSIONS_LESSONS_LEARNED.md#93-what-would-be-done-differently)
 — not a silent miscompilation of anything currently tested or
 documented as supported.
+
+**Superseded for `tracks` (ARCH-011).** `SemanticResult.tracks` builds
+one track per scheduled play, each with its own instrument's waveform
+and envelope, and every renderer reads `tracks`; so `play lead melody`
+plus `play pad melody` now sounds as written. The legacy
+`note_events` view keeps the behaviour above unchanged, for callers
+that still read it.
 
 ---
 
@@ -273,3 +306,491 @@ repeats this note where a user of the format will see it.
 
 **Consequences.** None functional — purely a documentation-honesty
 decision.
+
+---
+
+## ARCH-011 — v2 arrangement features: resolve timing in semantic, gate mixing per backend
+
+**Problem.** v2 adds a tempo map, time signatures, ties, tuplets,
+`use`/`transpose`, play placement, sections/song, instrument
+`gain`/`pan`/`program`, a drum `kit`, per-instrument effects and
+`reverb`. Which of these must each backend implement, and how do old
+programs keep their exact output?
+
+**Decision.**
+
+1. The semantic stage resolves every timing feature. It flattens each
+   pattern once into a template (exact `Fraction` positions, so
+   triplets land on 2/3 and 4/3 exactly), lays out the schedule (top
+   `play` lines plus the song cursor) and instantiates one `Track` per
+   scheduled play. Every event carries absolute `start_sec`/`dur_sec`
+   from the tempo map. With one tempo these equal the legacy
+   `beats * (60 / tempo)` bit for bit.
+2. Backends read `start_sec`/`dur_sec` and round to samples in Python
+   (ARCH-001), so the C++ and MLIR backends get the tempo map, ties,
+   tuplets, transposition and sections with no generated-code change.
+   `gain` folds into each event's amplitude in every synth backend.
+   `program` is ignored by the synth backends (it selects a General
+   MIDI timbre for MIDI export and SoundFont rendering only).
+3. `pan`/stereo, `kit`, `effect ... on <instrument>` and `reverb` run
+   only on the Python backend. The C++ and MLIR backends reject them up
+   front, following ARCH-004, with
+   `'<feature>' is not supported by the C++ backend (line N); use --backend python`
+   (`MLIR backend` for MLIR). The line is the feature's first source
+   line, kept in `SemanticResult.feature_lines`.
+4. `reference.render_tracks` keeps the v1 mono path (one buffer, no
+   per-track work) whenever no instrument pans, has its own effects or
+   is a `kit`. Only then does it render per-track stems: synth at
+   `velocity * gain`, track effects, equal-power pan, master effects
+   per channel, peak-normalize to 0.95.
+
+**Rationale.** Timing is score logic and belongs before any backend,
+where one implementation serves all three backends and the MIDI and
+SoundFont paths. Stereo buffers, per-track effect buses, convolution
+reverb and drum synthesis would each be a large parity port in the
+single-buffer C++/MLIR drivers; a clear error beats a backend that is
+quietly different (ARCH-004).
+
+**Affected.** `src/semantic.py` (templates, layout, tempo map, tracks),
+`src/reference.py` (`render_tracks`, `render_track_stem`, `kit_voice`,
+`apply_reverb`, stereo `write_wav`), `src/codegen.py` and
+`src/codegen_mlir.py` (`check_unsupported_features`,
+`backend_events`, `event_sample_range`, `event_amplitude`).
+
+**Consequences.** Every v1 example renders the same samples as before
+(checked against pre-change WAVs). ARCH-005 is superseded for `tracks`:
+each track uses its own instrument, while the legacy `note_events` view
+keeps the ARCH-005 behaviour. The C++ backend embeds frequencies as
+`float`, so long high notes can drift a few LSB from the reference; the
+parity tests keep to the existing `<= 3` budget.
+
+**Update (2026-12-11).** Point 3 is superseded: the C++ and MLIR
+backends now render `pan`/stereo (and accept `--stereo`), `kit`/`hit`
+(all 15 pieces), `effect ... on <instrument>` (all 5 types plus reverb)
+and global `reverb`, as well as `slide` and `envelope`. Neither raises
+the `'<feature>' is not supported` error any more;
+`check_unsupported_features` still exists in `codegen.py` but neither
+backend calls it. Only `--renderer sf2` stays Python-only (it is a
+renderer, not a synth backend). How:
+
+- C++: programs that use any of these features go through
+  `_generate_cpp_full`, a port of `render_tracks` (per-track stems,
+  per-track effects, equal-power pan `L = cos((p+1)*pi/4)`,
+  `R = sin((p+1)*pi/4)`, sum, master effects, normalize to 0.95, int16,
+  stereo WAV; `reverb` is a radix-2 FFT convolution in the generated
+  code). Measured 0 LSB difference from Python on every v2 feature
+  test, `examples/features`, `examples/eval` and
+  `examples/songs/kangal_irandal_full.tune` (C++ 1.33 s vs Python
+  4.82 s). Other programs keep the original vectorized single-buffer
+  template unchanged, with its known 1-sample `-ffast-math` edge flips.
+- MLIR: the same split. Legacy programs keep the old path (at most
+  1 LSB from the reference, including `slide`/`envelope`); the rest
+  take a stem path where `@run_program` does everything, including
+  delay and FFT reverb (separate re/im memrefs), in standard dialects.
+  Bit-exact (0 LSB) on the stem-path tests including kangal (MLIR
+  5.69 s including compile).
+- Tests: `tests/test_cpp_v2_parity.py` (1 LSB tolerance) and
+  `tests/test_mlir_v2_parity.py` (3 LSB tolerance).
+
+**Update (2026-12-11).** The C++ split is gone: every program uses the
+renderer above, now `generate_cpp` itself (`uses_full_renderer` and
+the single-buffer template were removed). Programs that used the old
+template now also match the reference at 0 LSB (they had one-sample
+edge flips, see ARCH-002), and a program with no events writes an
+empty WAV as the reference does. Timing on this machine: kangal C++
+1.37 s vs Python 4.96 s, `examples/eval/g4_full_band.tune` C++ 15 ms
+vs Python 73 ms (both already used the renderer, so unchanged);
+`g2_melody_bass.tune` C++ 8.1 ms before vs 9.9 ms after (Python
+26 ms). All C++ parity tests (`tests/test_codegen.py`, including every
+bundled example, and `tests/test_cpp_v2_parity.py`) use a 1 LSB
+tolerance. The MLIR split is unchanged.
+
+---
+
+## ARCH-012 — Expressive pitch and timing: one phase model, humanize in semantic
+
+**Problem.** Film-score leads need vibrato, pitch bends (gamaka) and
+slightly loose timing. Every backend must render them identically, and
+programs that do not use them must keep byte-identical audio.
+
+**Options.** (a) Per-sample frequency formulas written separately in
+Python, C++ and MLIR; (b) one phase model, defined once and copied
+term by term into each backend; (c) apply humanize in each backend's
+scheduler versus (d) once in the semantic stage.
+
+**Decision.**
+
+1. One phase model (b). For a note of `n` samples, `u = s / n`, the
+   bend is a piecewise-linear curve in semitones (segments
+   `(x, y, slope)`, last slope 0), vibrato adds
+   `depth * sin(2*pi*rate*(t - delay))` for `t >= delay`, and the
+   frequency is `base * exp2(semis / 12)` where `base` is the note
+   (or the `slide` line). Phase is the running sum of `freq / sr`,
+   wrapped with `x - floor(x)`, so phase is the integral of frequency
+   and has no jumps. `reference.mod_phase`, the C++ `synth_mod`
+   kernel and the MLIR `@mod_phase` function follow the same order of
+   operations; `exp2` and `sin` match libm bit for bit in the test
+   environment.
+2. Only notes with vibrato or a bend take the new path. The C++ event
+   table gains a trailing `mod` column (-1 when unused) and the `Mod`
+   and `Pt` tables are empty for legacy programs. MLIR adds
+   `@mod_phase` and `@synth_event_phased` only when a note uses them.
+3. Humanize (d) runs in `semantic._instantiate`: a splitmix64 hash of
+   (seed, track, event ordinal, channel) gives each event a timing and
+   a velocity offset. Backends see ordinary `start_sec` and
+   `velocity` values and need no change. An event never moves before
+   0 or before an event that was written earlier.
+4. MIDI carries bends and vibrato as pitch-wheel events every 10 ms
+   with an RPN 0 bend range per channel (at least 2 semitones); the
+   SoundFont renderer sends the same values to `pitchbend`.
+
+**Rationale.** A single model keeps parity at 0 LSB on C++ and within
+3 LSB on MLIR without per-backend tuning. Humanize in semantic makes
+the jitter deterministic and identical everywhere for free.
+
+**Affected modules.** `parser.py`, `ast_nodes.py`, `semantic.py`,
+`reference.py`, `codegen.py`, `codegen_mlir.py`, `midi_export.py`,
+`sf2_render.py`.
+
+**Consequences.** Vibrato and bends are not allowed on tied notes or
+kit instruments. Modulated notes use a scalar loop in C++ (the phase
+sum is sequential), so they are slower than plain notes; programs
+without them are unchanged. Tests: `tests/test_expressive.py`.
+
+## ARCH-013 — Tabla and mridangam: one recipe table, tuned kit voices
+
+**Problem.** Film songs in Tamil and Hindi lean on tabla and mridangam,
+which a Western drum kit cannot fake. The strokes are pitched (the
+treble head is tuned to the song's tonic), some glide in pitch (the
+bayan "wah" of `ge`), and all three backends must still give the same
+samples. MIDI has no such instruments.
+
+**Options.** (a) A new `tabla` waveform with its own statement;
+(b) more pieces in the existing `kit`, with a `tune` option on the
+instrument; (c) sampled strokes from recordings.
+
+**Decision.** (b), with modal synthesis.
+
+1. `src/indian_kit.py` (no numpy) holds the 12 strokes as data: length,
+   partials `(head, ratio, amp, decay)` on the treble head (`T`, the
+   `tune` pitch, default C#4) or the bass head (`0.4 T`), an optional
+   glide (exponential approach from `r0` to `r1` of the bass pitch,
+   phase from a running sum) and optional noise (highpassed, or plain).
+   `kit_recipe(name, tune_hz)` turns this into absolute frequencies in
+   Python floats.
+2. All backends build the voice from `kit_recipe`: `reference.kit_voice`
+   sums the parts in table order; the C++ template gets them as rows of
+   a `Part` table plus glide and noise columns on the kit row; MLIR emits
+   one `@kit_<piece>` function per (piece, tune) pair. Same terms, same
+   order, same seeds as the existing kit pieces, so the noise and the
+   decays are bit-identical.
+3. `tune` is resolved in semantic analysis into `NoteEvent.drum_tune`,
+   set only for the 12 tuned pieces; a kit voice is keyed by
+   `(drum, drum_tune)`, so Western pieces in a tuned kit and untuned
+   programs keep their old voices and audio.
+4. MIDI and the SoundFont renderer map each stroke to the nearest GM
+   hand drum (congas, bongos, timbales, floor toms, agogo) on
+   channel 10. Tuning and glides are not sent.
+
+**Rationale.** A kit piece already has the right semantics (one-shot,
+duration only moves the cursor, `@` velocity), so no new statement or
+check was needed. Data in one table keeps the three backends in step:
+the parity tests show 0 LSB on C++ and on MLIR. Synthesis needs no
+sample files and stays deterministic; samples (c) would add licensed
+assets and break parity with the compiled backends.
+
+**Affected modules.** `indian_kit.py` (new), `parser.py`, `ast_nodes.py`,
+`semantic.py`, `reference.py`, `codegen.py`, `codegen_mlir.py`.
+
+**Consequences.** The strokes are an approximation of the real drums
+(no syahi resonance model, no finger damping); the MIDI and SoundFont
+paths lose the tuning. Each distinct tune adds a voice per stroke used
+(memory and one MLIR function each). Tests: `tests/test_indian_kit.py`.
+
+
+## ARCH-014 — Mixing and mastering: one DSP module, master bus replaces the normalize
+
+**Problem.** A render was the raw sum of the tracks, peak normalized to
+0.95. Songs came out with the kick and bass fighting, no control of
+dynamics, and a loudness that depended on the arrangement (about
+-13 LUFS for the Kangal Irandal arrangement, against -9 to -11 LUFS for
+commercial pop). The fix must keep the three backends in step (C++
+0 LSB, MLIR within 3 LSB) and leave every existing program
+bit-identical.
+
+**Options.** (a) Effects in the existing `effect` chain (one positional
+argument list per effect); (b) dedicated statements with named options
+(`eq`, `compress`, `duck`, `master`) and a separate stage after the
+per-track effects; (c) render stems and leave mixing to an external
+tool.
+
+**Decision.** (b).
+
+1. `src/mixing.py` (numpy) holds the DSP and its constants: RBJ biquads,
+   a feed-forward compressor with soft knee and a duck depth cap, the
+   BS.1770-4 integrated loudness, mid/side width, and a lookahead
+   brickwall limiter with a true-peak detector. Every coefficient is
+   designed there in Python floats (`biquad_coeffs`, `comp_constants`,
+   `limiter_constants`, `tp_kernels`, `kweight_coeffs`) and handed to
+   the C++ template as tables and to MLIR as constants, so the backends
+   run the same arithmetic on the same numbers.
+2. Semantic analysis resolves the statements into
+   `InstrumentInfo.eq/.compressor/.duck` and `SemanticResult.master`
+   (presets expanded, options checked, times in seconds).
+3. Per track the order is synth, `effect ... on`, EQ bands, compressor,
+   duck, pan. The duck's key is the key instrument's dry synth render
+   (only the chosen kit pieces), so it does not depend on the key's
+   effects or on render order.
+4. The master bus runs only when the program has one: trim to -20 LUFS,
+   EQ, glue compressor, width, then loudness gain plus limiter in 4
+   passes, with the gain re-aimed at the target after each pass
+   (2 passes landed about 0.5 LU short; 4 land within about 0.1 LU).
+   Without it, the 0.95 normalize stays.
+5. Bit-exact recursions: the biquad is transposed direct form II in the
+   order of `scipy.signal.lfilter` (the Python fast path when it gives
+   the same bits), compressor smoothing and limiter release are
+   sequential loops, sums are sequential in a fixed order, `log10`/`pow`
+   come from libm in every backend, and the C++ mixing code is compiled
+   with `no-fast-math` and `fp-contract=off` under the CLI's
+   `-ffast-math`.
+6. The limiter holds a lookahead window minimum of the needed gain,
+   releases exponentially and averages over the window, so the gain is
+   at or below the need at every sample; a final clip makes the ceiling
+   strict. Its peak detector takes the larger of the sample and seven
+   interpolated points between samples (8x oversampling, 128-tap
+   Hann-windowed sinc, DC gain 1), measured once on the limiter input
+   and scaled by each pass's gain. After the last pass a true-peak check
+   runs the same detector on the output; if it is above the ceiling
+   minus 0.4 dB, the whole output is scaled down to that level.
+7. `--renderer sf2` runs the same `process_track` on the SoundFont stems
+   of instruments with mixing and the same `master_bus` on the sum.
+   MIDI export ignores the stage.
+
+**Rationale.** Named options read like a mixing console and allow
+ranges and hints per option ("did you mean 5 ms?"), which the
+positional `effect` syntax cannot give. Keeping all design math in one
+module means a new backend only reimplements a few loops. Gating on
+`has_track_mixing` and `result.master` keeps old programs on their old
+code path, so their audio does not change.
+
+**Affected modules.** `mixing.py` (new), `ast_nodes.py`, `parser.py`,
+`semantic.py`, `reference.py`, `codegen.py`, `codegen_mlir.py`,
+`sf2_render.py`.
+
+**Consequences.** Mixing is offline and whole-song: the loudness stage
+needs the full mix, and the master costs about 4 limiter passes plus
+loudness measurements (a few seconds for a 75 s song in Python). The
+final true-peak trim keeps the output under the ceiling on a 4x
+polyphase meter, ffmpeg's EBU R128 meter and an ideal (FFT) 8x meter;
+the 0.4 dB margin covers content right at the Nyquist frequency, which
+any finite interpolator under-reads. The trim costs about 0.4 LU, so a
+limited song lands about 0.4 LU under its loudness target. There
+is no per-track saturation; volume automation, send buses, multiband
+compression and master saturation came later (ARCH-015). Tests:
+`tests/test_mixing.py`.
+
+## ARCH-015 — Automation, send buses and master polish: piecewise gains, returns before the master
+
+**Problem.** After ARCH-014 every mix setting was constant for the whole
+song: no fades, no swells, and a reverb on several tracks meant one
+reverb per track, each in its own room. The `pop` master reached
+-11.4 LUFS on the Kangal Irandal arrangement, against -9 to -10 LUFS
+for loud commercial pop; pushing its loudness target to -9 made the
+limiter do 9.7 dB of gain reduction. The Python master also took about
+30 s, 28 s of it in the true-peak detector. Constraints as in ARCH-014:
+C++ 0 LSB, MLIR within 3 LSB, existing programs bit-identical, true
+peak at or under the ceiling.
+
+**Options.** For automation: (a) per-sample curves evaluated by each
+backend from the points; (b) curves resolved in semantic into pieces
+of closed form, evaluated per sample by one small function. For buses:
+(a) per-track `effect` copies (the old way); (b) named buses fed by
+sends, returned before the master. For loudness: (a) raise the `pop`
+target; (b) a new preset with saturation (and optionally multiband
+compression) before the limiter, keeping `pop` as it is.
+
+**Decision.** (b) in all three.
+
+1. `automate volume [<pos>: <level>, ...] [on <inst>]` and
+   `fade in|out <len> [at <pos>] [on <inst>]`. Semantic resolves the
+   points to time segments; `mixing.automation_pieces` turns them into
+   pieces `(s0, s1, kind, a, b)` over sample ranges:
+   kind 0 is linear gain `a + b*j` (ramps to or from `-inf`), kind 1 is
+   a dB ramp `10^((a + b*j)/20)`. Coefficients are computed once in
+   Python and emitted as tables, so the backends only evaluate a
+   formula per sample in the same operation order. A track curve runs
+   after `eq`/`compress`/`duck`, before the pan; a master curve runs
+   after the limiter and loudness gain, before the true-peak trim, so
+   a fade never pushes the peak up.
+2. `bus <name> = <effect> <args>`, `effect ... on <bus>` and
+   `send <inst> to <bus> [<dB>] [pre]`. Sends are post-automation by
+   default (`pre` taken before it), both before the pan. The bus sums
+   its sends, runs its effect chain once (a bus `delay` returns echoes
+   only; a bus `reverb` uses its mix as given) and returns centered
+   after the tracks, before the master effects. Bus buffers are sized
+   with the effect tails, so a reverb tail extends the song.
+3. `master ... drive <dB> multiband 0|1` and a `master loud` preset.
+   Saturation is a cubic soft clip, `u = clip(x*k, -1.5, 1.5)`,
+   `y = x*dry + (u - (4/27)*u^3)/k * wet`, followed by an 18 kHz
+   Butterworth lowpass that removes the aliased and near-Nyquist
+   content the true-peak meter under-reads. Multiband is a 3-band
+   Linkwitz-Riley 4th-order split (200 Hz, 2.5 kHz) with the low band
+   passed through the second crossover's allpass, so the band sum is
+   an allpass (flat within 1.5e-12 dB) when no band compresses. It
+   runs before the glue compressor; saturation runs after it.
+4. `loud` = `pop` + drive 12 dB, loudness target -9 LUFS, no multiband.
+   On the Kangal premaster: `pop` -11.42 LUFS / 12.66 dB crest / 6.2 dB
+   peak limiter gain reduction; `pop` at -9 gives -9.63 LUFS / 9.7 dB;
+   `loud` gives -9.43 LUFS / 10.63 dB crest / 3.6 dB. Adding the
+   multiband gave -9.44 LUFS (no gain), so it stays off in every preset
+   and is an option. `pop` is unchanged, so existing programs keep
+   their audio.
+5. `tp_level` runs in blocks of 16384 samples with the same per-sample
+   operation order, bit-identical to the old single-pass version. The
+   Python master on Kangal went from 29.8 s to 7.5 s.
+6. `--renderer sf2` applies track automation and sends per channel and
+   returns each bus at gain 1 on both channels.
+
+**Rationale.** Resolving curves into closed-form pieces in semantic
+keeps one source of truth for times and dB math, so C++ matches Python
+bit for bit and MLIR needs only one extra library function. A bus is the
+standard console way to share one reverb; returning it before the
+master keeps the master chain unchanged. Saturation lowers the crest
+factor before the limiter, so the same loudness needs less limiting
+(3.6 dB instead of 9.7 dB) and transients keep their shape. A new
+preset instead of a changed `pop` leaves every existing render
+bit-identical.
+
+**Affected modules.** `mixing.py`, `ast_nodes.py`, `parser.py`,
+`semantic.py`, `reference.py`, `codegen.py`, `codegen_mlir.py`,
+`sf2_render.py`.
+
+**Consequences.** Only volume is automatable; pan, sends and effect
+parameters are fixed. Saturation is not oversampled; the 18 kHz lowpass
+handles aliasing at the drive levels allowed (0 to 24 dB). `loud` lands
+about 0.5 LU under its -9 LUFS target (the true-peak trim, as in
+ARCH-014). A reverb bus on a song's last notes adds about 1 s to the
+render. The sf2 renderer returns buses at gain 1 rather than with an
+equal-power pan. Tests: `tests/test_automation.py`.
+
+## ARCH-016 — Tempo ramps: linear in beats, exact integral in semantic, MIDI staircase
+
+**Problem.** The tempo map of ARCH-011 had only step changes, so an
+accelerando or a closing ritardando had to be faked with many small
+`tempo ... at` lines. A ramp needs a time formula that every backend
+shares, positions in bars and beats (notes, `play ... at`, sections,
+automation, fades) that follow it, a MIDI form, and no change at all
+for programs without ramps (C++ 0 LSB, MLIR within 3 LSB, existing
+renders bit-identical).
+
+**Options.** For the curve: (a) tempo linear in beats; (b) tempo
+linear in time; (c) seconds per beat linear in beats. For where the
+math lives: (a) each backend integrates the ramp; (b) semantic resolves
+every onset to seconds, as for step changes. For MIDI: (a) one tempo
+event at the ramp start (wrong timing); (b) a staircase of tempo
+events.
+
+**Decision.** Curve (a), semantic (b), MIDI (b).
+
+1. Syntax: `tempo A to B over N bars|beats [at <pos>]`,
+   `tempo A to B from <pos> to <pos>`, and `accel` / `rit` (also
+   `accelerando` / `ritardando`) `to B ...` with the same tails,
+   starting from the tempo in force. In a `song` a ramp starts at the
+   cursor and takes the `over` form only. `over N bars` is counted
+   through the time-signature map from the start.
+2. On a ramp of `L` beats from `p0` to `p1`, `bpm(b) = p0 + d x / L`
+   with `d = p1 - p0`, `x = b - b0`. Since `dt/db = 60 / bpm(b)`,
+   `t(b) = t0 + 60 L / d * ln(bpm(b) / p0)`, computed as
+   `60 L / d * log1p(d x / (L p0))`; the inverse is
+   `x = L p0 / d * expm1(d (t - t0) / (60 L))`. `p1 = p0` is stored as a
+   plain step, so `d` is never 0 in the formula.
+3. `TempoPoint` gains `ramp_to` and `ramp_end` (both None on a constant
+   segment). A ramp is a ramp point at its start plus a constant point
+   at its end. `_beat_to_sec`, `_span_sec`, `_sec_to_beat` and the new
+   `_tempo_at` branch on `ramp_to`; the constant branch keeps the old
+   expressions, and a program without ramps takes the old map-building
+   path unchanged.
+4. Strum delays and humanize shifts are seconds: inside a ramp they go
+   through seconds and back (`_shift_beat`), outside it they keep the
+   old `bpm / 60` product bit for bit.
+5. Errors (with the line): overlapping ramps, a step strictly inside a
+   ramp, `accel` not raising or `rit` not lowering the tempo in force,
+   non-positive tempo or length, end not after start, and a
+   `tempo A to B` whose `A` differs from a step at the same position.
+   A step on a ramp's start or end is allowed.
+6. MIDI: one FF51 per 1/16 note (PPQ / 4 ticks) across the ramp, each
+   holding the step's average tempo `(beats) * 60 / (exact seconds)`,
+   so step boundaries land on the exact ramp times and the file's
+   length equals the render; only the microsecond rounding of FF51
+   remains. Pitch-bend ticks of notes map seconds back through the
+   ramp.
+
+**Rationale.** Musicians write a ramp over bars, and tempo linear in
+beats has a closed-form time and inverse, so it is exact and
+deterministic with no numerical integration. Option (b) is the
+DAW-automation view (it makes the ramp linear on a time ruler), but
+its endpoints are in seconds that depend on the ramp itself, which is
+awkward for a bar-based score. Option (c) is linear time per beat
+(onsets a quadratic in beats), simple but it makes the tempo change
+slowly at first and fast at the end of an accelerando, which sounds
+uneven. Resolving in semantic keeps ARCH-011's single source of truth:
+backends still read `start_sec`/`dur_sec` and round in Python
+(ARCH-001), so C++ and MLIR need no generated-code change. The average
+tempo per MIDI step keeps the exported file in sync with the audio
+rather than drifting as a sampled instantaneous tempo would.
+
+**Affected modules.** `ast_nodes.py`, `parser.py`, `semantic.py`,
+`midi_export.py`. `reference.py`, `codegen.py`, `codegen_mlir.py` and
+`sf2_render.py` are unchanged; they read the resolved seconds.
+
+**Consequences.** Only linear-in-beats ramps exist; curved ramps are a
+v3 candidate. A DAW reading the MIDI sees a 1/16-note staircase rather
+than a smooth ramp (inaudible at that step size). The legacy
+`note_events` view still uses the beat-0 tempo, as it did for step
+changes. Measured on the test programs: C++ 0 LSB, MLIR 0 to 1 LSB.
+Tests: `tests/test_tempo_ramps.py`.
+
+## ARCH-017 — Recorded tabla in the SoundFont renderer: CC-BY samples outside the repo, mixed into the kit's stem
+
+**Problem.** General MIDI has no tabla, so `--renderer sf2` played the
+kit's tabla strokes on congas, bongos and timbales (ARCH-013's GM map),
+losing the kit `tune`, the bayan and the dayan's ring. A real-sounding
+tabla needs recordings, but the repository ships no audio, the renders
+must stay deterministic, and the synth backends (python/cpp/mlir) and
+every program without tabla strokes must not change.
+
+**Options.** For the sound: (a) a tabla SoundFont (none found under a
+clear free license with all the bols); (b) a CC-BY recorded stroke set
+played by Tune's own code; (c) better synthesis. For where the samples
+enter: (a) a second synth fed by a generated .sf2; (b) numpy voices
+added into the kit's stem after the synth renders it. For takes: (a)
+one fixed take; (b) a seeded random take; (c) a fixed round robin.
+
+**Decision.** Sound (b): the "Tabla strokes dataset" by S. Deolekar
+(Zenodo, DOI 10.5281/zenodo.4327350, CC-BY-4.0), takes 01-12 of its 13
+classes, downloaded by `setup.sh` (md5-checked, gitignored
+`samples/tabla_deolekar/`, ATTRIBUTION.txt). Entry (b): `sf2_render`
+leaves the seven tabla strokes out of the note schedule and adds the
+voices from `src/tabla_samples.py` (`velocity * gain/max gain * 0.25`,
+tinysoundfont's pan law) into the same stem, so effects, mixing, sends
+and the master chain apply unchanged. Takes (c): the three takes nearest
+the class medoid, used in turn per stroke in time order.
+
+1. Mapping by spectra (energy bands, decay, peaks; SOUNDFONT.md 4.2):
+   na = Na, tin = Tin, tun = Di (the dataset's Tu is a short 774 Hz
+   stroke), ge = Ge, ka = Ka, dha = Da (Na rim + bayan), dhin = Dh
+   (open ring + bayan). The mridangam strokes keep their GM notes.
+2. Pitch: the recordings ring at about 307 Hz (not the record's C#4),
+   with per-class values for Di, Dh and Tin; a stroke is resampled by
+   `tune / ring` in one band-limited FFT resample, so `tune` C#4 rings at
+   C#4 (tested within 2 %).
+3. `TUNE_TABLA_SAMPLES=0` or `render_sf2(..., tabla_samples_on=False)`
+   keeps the GM notes; missing samples print one line and keep them.
+
+**Consequences.** sf2 renders of programs with tabla strokes change
+(`examples/features/tabla.tune`, `examples/songs/kangal_irandal_full.tune`);
+every other sf2 render and every synth-backend render is bit-identical
+(all examples hashed on the four renderers before and after). The MIDI
+export is unchanged. The tape-speed shift ties the decay to the tune,
+and with one player and three takes per stroke there are no velocity
+layers. Tests: `tests/test_tabla_samples.py`.

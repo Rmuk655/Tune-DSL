@@ -1,0 +1,65 @@
+# Transcription eval g3: piano chords + melody + bass, 106 bpm, 8 bars.
+# Original tune written for the eval suite (eval_transcription.py).
+# eval-stems: melody=lead bass=bass
+tempo 106
+time 4/4
+
+instrument lead = triangle program 74
+instrument piano = triangle program 1
+instrument bass = saw program 34
+
+pattern tune {
+  note E5 : 1
+  note G5 : 1
+  note C6 : 1/2
+  note B5 : 1/2
+  note G5 : 1
+  note A5 : 1
+  note E5 : 1
+  note C5 : 1
+  note E5 : 1
+  note F5 : 1/2
+  note G5 : 1/2
+  note A5 : 1
+  note C6 : 1
+  note A5 : 1
+  note G5 : 1
+  note F5 : 1
+  note D5 : 2
+  note E5 : 1/2
+  note F5 : 1/2
+  note G5 : 1
+  note E5 : 1
+  note C5 : 1
+  note A5 : 1/2
+  note G5 : 1/2
+  note E5 : 1
+  note C5 : 2
+  note F5 : 1
+  note A5 : 1
+  note G5 : 1
+  note B5 : 1
+  note C6 : 4
+}
+
+pattern comp {
+  repeat 4 {
+    chord [C4, E4, G4] : 2 @ 0.6
+    chord [A3, C4, E4] : 2 @ 0.6
+    chord [F3, A3, C4] : 2 @ 0.6
+    chord [G3, B3, D4] : 2 @ 0.6
+  }
+}
+
+pattern roots {
+  repeat 4 {
+    note C3 : 2 @ 0.8
+    note A2 : 2 @ 0.8
+    note F2 : 2 @ 0.8
+    note G2 : 2 @ 0.8
+  }
+}
+
+play lead tune
+play piano comp
+play bass roots

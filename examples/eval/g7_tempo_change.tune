@@ -1,0 +1,58 @@
+# Transcription eval g7: tempo 100 for 8 bars, then 80 from bar 9 (16 bars).
+# Original tune written for the eval suite (eval_transcription.py).
+# Uses the v2 syntax (tempo ... at bar).
+# eval-stems: melody=lead bass=bass
+# eval-tempo-change: 9 80
+tempo 100
+tempo 80 at bar 9
+time 4/4
+
+instrument lead = triangle program 74
+instrument bass = saw program 34
+
+pattern tune {
+  repeat 4 {
+    note G4 : 1
+    note E4 : 1/2
+    note F4 : 1/2
+    note G4 : 1
+    note C5 : 1
+    note A4 : 1
+    note C5 : 1/2
+    note B4 : 1/2
+    note A4 : 1
+    note E4 : 1
+    note F4 : 1/2
+    note G4 : 1/2
+    note A4 : 1
+    note C5 : 1
+    note A4 : 1
+    note G4 : 2
+    note B4 : 1
+    note D5 : 1
+  }
+}
+
+pattern roots {
+  repeat 4 {
+    note C3 : 1
+    note C3 : 1
+    note G2 : 1
+    note G2 : 1
+    note A2 : 1
+    note A2 : 1
+    note E2 : 1
+    note E2 : 1
+    note F2 : 1
+    note F2 : 1
+    note C3 : 1
+    note C3 : 1
+    note G2 : 1
+    note G2 : 1
+    note D3 : 1
+    note D3 : 1
+  }
+}
+
+play lead tune at bar 1
+play bass roots at bar 1

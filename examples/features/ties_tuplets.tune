@@ -1,0 +1,22 @@
+# Feature demo: ties (`~`) and tuplets.
+tempo 96
+
+instrument lead = triangle
+instrument keys = sine
+
+pattern line {
+  triplet { note C5 : 1  note D5 : 1  note E5 : 1 }   # 3 notes in 2 beats
+  note G5 : 2 ~
+  note G5 : 1/2                                       # one 2.5-beat G5
+  tuplet 3:2 { note F5 : 1/2  note E5 : 1/2  note D5 : 1/2 }
+  note C5 : 1/2
+  note C5 : 3
+}
+
+pattern held {
+  chord [C4, E4, G4] : 4 ~
+  chord [C4, E4, G4] : 4      # held for 8 beats, no re-attack
+}
+
+play lead line
+play keys held

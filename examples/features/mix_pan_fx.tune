@@ -1,0 +1,23 @@
+# Feature demo: gain, pan, GM program and per-instrument effects.
+tempo 100
+
+instrument bass = square envelope 0.005 0.05 gain 0.7 pan -0.5 program 34
+instrument gtr  = pulse gain 0.5 pan 0.6 program 26
+instrument pad  = saw gain 0.4 program 89
+
+effect lowpass 1500 on pad
+effect reverb 1.5 0.3 on pad
+effect delay 0.3 0.3 on gtr
+
+pattern roots { note C2 : 2  note G2 : 2  note A2 : 2  note F2 : 2 }
+pattern stabs {
+  strum [C4, E4, G4] : 2 delay 0.02
+  strum [B3, D4, G4] : 2 delay 0.02
+  strum [C4, E4, A4] : 2 delay 0.02
+  strum [C4, F4, A4] : 2 delay 0.02
+}
+pattern pads { chord [E3, G3, C4] : 4  chord [F3, A3, C4] : 4 }
+
+play bass roots
+play gtr stabs
+play pad pads

@@ -1,0 +1,29 @@
+# Feature demo: sections laid out end to end by a `song` block.
+tempo 110
+
+instrument bass = triangle
+instrument keys = sine
+
+pattern bass_a { note C3 : 2  note G2 : 2 }
+pattern bass_b { note F2 : 2  note G2 : 2 }
+pattern keys_a { chord [C4, E4, G4] : 4 }
+pattern keys_b { chord [F4, A4, C5] : 2  chord [G4, B4, D5] : 2 }
+
+section intro bars 1 { play keys keys_a }
+section verse {
+  play bass bass_a repeat 2
+  play keys keys_a repeat 2
+}
+section chorus {
+  play bass bass_b repeat 2
+  play keys keys_b repeat 2 @ 0.9
+}
+
+song {
+  intro
+  verse
+  chorus
+  tempo 100
+  verse transpose 2
+  chorus
+}

@@ -1,0 +1,115 @@
+# Transcription eval g4: full band (kit, bass, guitar strums, pad, lead), 120 bpm, 8 bars.
+# Original tune written for the eval suite (eval_transcription.py).
+# Uses the v2 syntax (kit / hit, strum, program, play ... at bar).
+# eval-stems: melody=lead bass=bass
+tempo 120
+time 4/4
+
+instrument drums = kit
+instrument bass = saw program 34
+instrument guitar = square program 26 gain 0.6
+instrument pad = sine program 90 gain 0.5
+instrument lead = saw program 81
+
+pattern beat {
+  repeat 16 {
+    hit [kick, hihat] : 1/2
+    hit hihat : 1/2
+    hit [snare, hihat] : 1/2
+    hit hihat : 1/2
+  }
+}
+
+pattern roots {
+  repeat 2 {
+    note C3 : 1
+    note C3 : 1/2
+    note G2 : 1/2
+    note C3 : 2
+    note A2 : 1
+    note A2 : 1/2
+    note E2 : 1/2
+    note A2 : 2
+    note F2 : 1
+    note F2 : 1/2
+    note C3 : 1/2
+    note F2 : 2
+    note G2 : 1
+    note G2 : 1/2
+    note D3 : 1/2
+    note G2 : 2
+  }
+}
+
+pattern strums {
+  repeat 2 {
+    strum [G3, C4, E4] : 1 delay 0.015
+    strum [G3, C4, E4] : 1/2 delay 0.015
+    strum [G3, C4, E4] : 1/2 delay 0.015
+    strum [G3, C4, E4] : 2 delay 0.015
+    strum [A3, C4, E4] : 1 delay 0.015
+    strum [A3, C4, E4] : 1/2 delay 0.015
+    strum [A3, C4, E4] : 1/2 delay 0.015
+    strum [A3, C4, E4] : 2 delay 0.015
+    strum [A3, C4, F4] : 1 delay 0.015
+    strum [A3, C4, F4] : 1/2 delay 0.015
+    strum [A3, C4, F4] : 1/2 delay 0.015
+    strum [A3, C4, F4] : 2 delay 0.015
+    strum [G3, B3, D4] : 1 delay 0.015
+    strum [G3, B3, D4] : 1/2 delay 0.015
+    strum [G3, B3, D4] : 1/2 delay 0.015
+    strum [G3, B3, D4] : 2 delay 0.015
+  }
+}
+
+pattern pads {
+  repeat 2 {
+    chord [E3, B3] : 4
+    chord [E3, A3] : 4
+    chord [F3, A3] : 4
+    chord [F3, B3] : 4
+  }
+}
+
+pattern tune {
+  note G5 : 1
+  note E5 : 1/2
+  note G5 : 1/2
+  note C6 : 1
+  note B5 : 1
+  note A5 : 1
+  note C6 : 1
+  note E6 : 1
+  note C6 : 1
+  note A5 : 1/2
+  note G5 : 1/2
+  note F5 : 1
+  note A5 : 1
+  note C6 : 1
+  note B5 : 2
+  note D6 : 1
+  note B5 : 1
+  note C6 : 1/2
+  note B5 : 1/2
+  note G5 : 1
+  note E5 : 1
+  note G5 : 1
+  note A5 : 1
+  note E5 : 1/2
+  note A5 : 1/2
+  note C6 : 2
+  note F5 : 1
+  note A5 : 1/2
+  note C6 : 1/2
+  note A5 : 1
+  note F5 : 1
+  note G5 : 2
+  note B5 : 1
+  note D6 : 1
+}
+
+play drums beat at bar 1
+play bass roots at bar 1
+play guitar strums at bar 1
+play pad pads at bar 1
+play lead tune at bar 1

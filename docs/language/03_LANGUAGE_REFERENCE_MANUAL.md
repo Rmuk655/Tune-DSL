@@ -1,6 +1,7 @@
 # 3. Tune DSL Language Reference Manual
 
-> This file is the normative baseline for Tune v1. It must stay in
+> This file is the normative baseline for Tune v1, plus the opt-in v2
+> arrangement extensions in §3.11. It must stay in
 > sync with [00_WHITEPAPER.md](00_WHITEPAPER.md)'s design principles
 > and with [05_LANGUAGE_EVOLUTION.md](05_LANGUAGE_EVOLUTION.md)'s frozen
 > scope boundary. A behavior change to the parser or semantic analyzer
@@ -22,6 +23,21 @@
 | [`slide` (3.5)](#35-pattern-body-statements) | pattern body | glide from the previous pitch to a new one |
 | [`strum` (3.5)](#35-pattern-body-statements) | pattern body | chord with staggered onsets |
 | [`repeat` (3.5)](#35-pattern-body-statements) | pattern body | unroll a body N times |
+| [`tempo ... at` (3.11)](#311-v2-arrangement-extensions) | top level / `song` | tempo change at a bar or beat |
+| [`tempo A to B`, `accel`, `rit` (3.11)](#tempo-ramps-accel-rit-tempo-a-to-b) | top level / `song` | gradual tempo change (accelerando / ritardando) |
+| [`time` (3.11)](#311-v2-arrangement-extensions) | top level / `song` | time signature (default 4/4) |
+| [`section` / `song` (3.11)](#311-v2-arrangement-extensions) | top level | named blocks of `play` lines, played in sequence |
+| [`tuplet` / `triplet` (3.11)](#311-v2-arrangement-extensions) | pattern body | squeeze N notes into the time of M |
+| [`use` (3.11)](#311-v2-arrangement-extensions) | pattern body | inline another pattern, optionally transposed |
+| [`hit` (3.11)](#311-v2-arrangement-extensions) | pattern body | drum hit(s) on a `kit` instrument |
+| [`humanize` (3.12)](#312-expressive-pitch-and-timing) | top level | seeded timing / velocity jitter |
+| [`vib` / `bend` (3.12)](#312-expressive-pitch-and-timing) | `note` option | vibrato and pitch-bend curves |
+| [`eq` (3.13)](#313-mixing-and-mastering) | top level | parametric EQ band on an instrument or the master bus |
+| [`compress` (3.13)](#313-mixing-and-mastering) | top level | compressor on an instrument, or the master glue compressor |
+| [`duck` (3.13)](#313-mixing-and-mastering) | top level | sidechain ducking keyed from another instrument |
+| [`master` (3.13)](#313-mixing-and-mastering) | top level | mastering chain: EQ, multiband, glue, saturation, width, loudness target, limiter |
+| [`automate` / `fade` (3.13)](#313-mixing-and-mastering) | top level | volume automation of an instrument or the master |
+| [`bus` / `send` (3.13)](#313-mixing-and-mastering) | top level | send/return bus with its own effects, fed by track sends |
 
 ## 3.1 Lexical Structure
 
@@ -53,33 +69,60 @@ tempo  instrument  pattern  note  chord  rest  repeat
 play   let          effect   slide  strum  envelope
 ```
 
-**Symbols:** `{ } [ ] ( ) : , / + - * = @`
+**Symbols:** `{ } [ ] ( ) : , / + - * = @ ~` (`~` is the v2 tie mark).
+
+**Contextual words** (v2). `at`, `bar`, `time`, `on`, `gain`, `pan`,
+`program`, `transpose`, `use`, `hit`, `tuplet`, `triplet`, `section`,
+`bars` and `song` are plain identifiers that the parser recognises only
+in the positions shown in §3.11, so older programs that use these names
+for instruments, patterns or `let` constants still compile.
 
 ## 3.2 Grammar
 
 ```text
 program        := stmt*
-stmt           := tempo_stmt | instrument_decl | let_stmt
-                | pattern_decl | play_stmt | effect_stmt | NEWLINE
+stmt           := tempo_stmt | time_stmt | instrument_decl | let_stmt
+                | pattern_decl | play_stmt | effect_stmt
+                | section_decl | song_decl | humanize_stmt | NEWLINE
 
-tempo_stmt     := "tempo" expr NEWLINE
-instrument_decl:= "instrument" IDENT "=" IDENT ["envelope" expr expr] NEWLINE
+tempo_stmt     := "tempo" expr [pos] NEWLINE | ramp_stmt
+ramp_stmt      := ("tempo" expr | "accel" | "rit") "to" expr ramp_tail NEWLINE
+ramp_tail      := "over" expr ("bars" | "beats") [pos] | "from" pos_body "to" pos_body
+time_stmt      := "time" INT "/" INT [pos] NEWLINE
+pos            := "at" pos_body
+pos_body       := ["bar"] expr
+instrument_decl:= "instrument" IDENT "=" IDENT inst_opt* NEWLINE
+inst_opt       := "envelope" expr expr | "gain" expr | "pan" expr | "program" expr
+                | ("vibrato" | "vib") vib_args | "tune" PITCH
+vib_args       := expr expr ["delay" expr]
+humanize_stmt  := "humanize" hum_opt+ ["on" IDENT] NEWLINE
+hum_opt        := "timing" expr ["ms" | "s"] | "velocity" expr | "seed" expr
 let_stmt       := "let" IDENT "=" expr NEWLINE
 pattern_decl   := "pattern" IDENT "{" NEWLINE* pattern_body "}" NEWLINE
-play_stmt      := "play" IDENT IDENT NEWLINE
-effect_stmt    := "effect" IDENT expr*  NEWLINE
+play_stmt      := "play" IDENT IDENT play_opt* NEWLINE
+play_opt       := pos | "transpose" expr | "repeat" expr | "@" expr
+effect_stmt    := "effect" IDENT expr* ["on" IDENT] NEWLINE
+section_decl   := "section" IDENT ["bars" expr] "{" play_stmt* "}"
+song_decl      := "song" "{" song_item* "}"
+song_item      := IDENT ("transpose" expr | "repeat" expr)* | tempo_stmt | time_stmt
+                  # a ramp_stmt in a song starts at the cursor: `over` form, no pos
 
 pattern_body   := pattern_stmt*
 pattern_stmt   := note_stmt | chord_stmt | rest_stmt | repeat_stmt
-                | slide_stmt | strum_stmt
+                | slide_stmt | strum_stmt | hit_stmt | use_stmt | tuplet_stmt
 
-note_stmt      := "note" PITCH ":" expr ["@" expr] NEWLINE
-chord_stmt     := "chord" "[" PITCH ("," PITCH)* "]" ":" expr ["@" expr] NEWLINE
+note_stmt      := "note" PITCH ":" expr note_opt* ["~"] NEWLINE
+note_opt       := "@" expr | ("vib" | "vibrato") vib_args | "bend" bend_spec
+bend_spec      := "[" expr ":" expr ("," expr ":" expr)* "]" | ["+"] expr
+chord_stmt     := "chord" "[" PITCH ("," PITCH)* "]" ":" expr ["@" expr] ["~"] NEWLINE
 rest_stmt      := "rest" ":" expr NEWLINE
 slide_stmt     := "slide" PITCH ":" expr ["@" expr] NEWLINE
 strum_stmt     := "strum" "[" PITCH ("," PITCH)* "]" ":" expr
                     [IDENT("delay") expr] ["@" expr] NEWLINE
 repeat_stmt    := "repeat" expr "{" NEWLINE* pattern_body "}" NEWLINE
+hit_stmt       := "hit" (IDENT | "[" IDENT ("," IDENT)* "]") ":" expr ["@" expr] NEWLINE
+use_stmt       := "use" IDENT ("transpose" expr | "@" expr)* NEWLINE
+tuplet_stmt    := ("tuplet" expr ":" expr | "triplet") "{" pattern_body "}"
 
 expr           := term (("+"|"-") term)*
 term           := factor (("*"|"/") factor)*
@@ -90,25 +133,38 @@ Notes:
 
 - `/` is purely arithmetic division to the parser; the "duration in
   beats" reading is a semantic convention, not a separate grammar rule.
+- Each `note_opt` and `hum_opt` may appear at most once, in any order.
+  `vib`, `vibrato`, `bend`, `humanize`, `timing`, `seed` and `ms` are
+  contextual identifiers too.
 - `strum`'s `delay` clause is a *contextual* identifier — the parser
   matches an `IDENT` token whose text is `"delay"`, not a reserved
   keyword.
 - `effect` statements may appear anywhere among top-level statements;
   they apply to the whole final mix in declaration order regardless of
   where they're written relative to `instrument`/`pattern`/`play`.
+- Inside a pattern body a statement's `NEWLINE` may be left out when
+  the next pattern statement follows on the same line, so
+  `triplet { note C4 : 1  note D4 : 1  note E4 : 1 }` is one line.
+  Section and song bodies work the same way:
+  `section s { play d h  play a m }` and
+  `song { tempo 60  intro  chorus repeat 2 }` are one line each. At top
+  level, every statement still needs its own line.
 
 ## 3.3 Top-Level Statements
 
 ### `tempo <expr>`
 Global BPM (1 beat = 1 quarter note). Must evaluate `> 0`. Defaults to
-**120** if never declared.
+**120** if never declared. If several plain `tempo` lines appear, the
+last one wins. `tempo <bpm> at ...` (v2, §3.11) adds a tempo change
+instead.
 
 ### `instrument <name> = <waveform> [envelope <attack> <release>]`
 `<waveform>` is one of `sine, square, saw, triangle, pulse, noise`.
 `attack`/`release` (seconds, each `>= 0`) override the default 5ms
 linear fade-in/out for notes played by this instrument. **Only the
 Python backend renders a custom envelope** — see §5. Instrument names
-must be unique.
+must be unique. v2 adds the waveform `kit` and the options `gain`,
+`pan` and `program` (§3.11).
 
 ### `let <name> = <expr>`
 A compile-time constant, fully resolved during semantic analysis. Must
@@ -124,7 +180,8 @@ be unique.
 ### `play <instrument> <pattern>`
 Schedules `pattern` on `instrument`, **starting at beat 0**. Multiple
 `play` statements overlap/layer rather than concatenate. Both names
-must already be declared.
+must already be declared. v2 options (`at`, `transpose`, `repeat`,
+`@`) place, transpose, loop and scale a play (§3.11).
 
 ### `effect <name> <args...>`
 Appends to the global effect chain, applied to the entire mixed buffer,
@@ -137,8 +194,10 @@ in declaration order, before final peak normalization:
 | `distortion` | 1 | drive — tanh soft-clip, peak-preserving |
 | `tremolo` | 2 | rate Hz, depth 0-1 — sine-LFO amplitude modulation |
 | `delay` | 2 | time sec, feedback 0-1 — feedback delay line |
+| `reverb` | 2 | decay sec `> 0`, mix 0-1 — convolution with a decaying-noise impulse response (v2) |
 
-There is no per-instrument or per-pattern effect scoping.
+`effect <name> <args...> on <instrument>` (v2) applies the effect to
+that instrument's part only, before panning and mixing (§3.11).
 
 ## 3.4 Expressions
 
@@ -175,7 +234,7 @@ A linear frequency glide from the most recently emitted pitched event
 `<pitch>`. Requires a preceding pitched event — using `slide` first in
 a pattern is a semantic error. Phase is computed as the true
 time-integral of the linearly-ramping frequency, not `freq(t)*t`, so
-the glide doesn't click. **Python backend only** — see §5.
+the glide doesn't click. Rendered by all three backends (§3.8).
 
 ### `strum [<pitch>, ...] : <duration> [delay <seconds>] [@ <velocity>]`
 Like `chord`, but each pitch starts `delay` seconds after the previous
@@ -213,6 +272,25 @@ at `C` (`B3` is just below `C4`).
   at least one `play`.
 - A program with zero `play` statements still compiles, with a warning,
   producing silence.
+- v2 checks (§3.11): pattern cycles, dangling or mismatched ties, `hit`
+  on a non-`kit` instrument and pitched statements on a `kit`, unknown
+  drum pieces, `transpose` on a `kit`, transposed pitches outside MIDI
+  0..127, option ranges (`gain >= 0`, `pan` in -1..1, `program` 1..128),
+  `tune` on a non-`kit` instrument,
+  `reverb` decay `> 0` and mix in 0..1, `effect ... on` an undeclared
+  instrument, time signatures off a bar boundary or with a
+  non-power-of-two denominator, and unknown section names in `song`.
+- Tempo ramp checks (§3.11): positive tempos and length, the end after
+  the start, `accel` raising and `rit` lowering the tempo in force, no
+  two ramps overlapping, no step `tempo` strictly inside a ramp, and no
+  `tempo A to B` whose start differs from a step `tempo` at the same
+  position.
+- Expressive checks (§3.12): vibrato rate 0..100 Hz, depth 0..12
+  semitones, delay `>= 0`; bend times in 0..1 and strictly increasing,
+  amounts within -24..24 semitones; no `vib`/`bend` on a tied note or
+  on a `kit`; `humanize` timing 0..1 s, velocity in [0, 1), integer
+  seed `>= 0`, at most one global and one per instrument, and its `on`
+  target must be declared.
 
 ## 3.8 Backend Feature Matrix
 
@@ -224,14 +302,35 @@ front end is entirely backend-agnostic. Select with
 | Feature | `python` | `cpp` | `mlir` |
 |---|:---:|:---:|:---:|
 | All 6 waveforms, velocity, all 5 effects, `strum` | ✅ | ✅ | ✅ |
-| `slide` | ✅ | ❌ hard error | ❌ hard error |
-| Per-instrument `envelope` | ✅ | ❌ hard error | ❌ hard error |
+| `slide` | ✅ | ✅ | ✅ |
+| Per-instrument `envelope` | ✅ | ✅ | ✅ |
+| v2 timing: tempo map, `time`, ties, tuplets, `use`, `transpose`, `play ... at/repeat/@`, `section`/`song` | ✅ | ✅ | ✅ |
+| v2 instrument `gain` | ✅ | ✅ | ✅ |
+| v2 `program` | ignored (MIDI/SF2 only) | ignored | ignored |
+| v2 `pan` / stereo output (`--stereo`) | ✅ | ✅ | ✅ |
+| v2 `kit` / `hit` (all 27 pieces, `tune`) | ✅ | ✅ | ✅ |
+| v2 `effect ... on <instrument>` | ✅ | ✅ | ✅ |
+| v2 `reverb` | ✅ | ✅ | ✅ |
+| `vib` / `vibrato`, `bend` curves | ✅ | ✅ | ✅ |
+| `humanize` (resolved in semantic analysis) | ✅ | ✅ | ✅ |
+| `eq`, `compress`, `duck`, `master` (§3.13) | ✅ | ✅ (0 LSB) | ✅ (≤ 3 LSB) |
+| `--renderer sf2` (SoundFont) | ✅ | ❌ error | ❌ error |
 | External toolchain | none (numpy only) | `g++` | `mlir-opt-21`, `mlir-translate-21`, `llc-21`, `gcc` |
 
-`cpp`/`mlir` raise a clear, actionable error (rather than silently
-dropping the feature) if the source uses `slide` or a custom
-`envelope` — see
-[../architecture/DECISIONS.md](../architecture/DECISIONS.md).
+`cpp` and `mlir` render every language feature the `python` backend
+renders. Programs that use `slide`, `envelope`, `kit`, `pan`/stereo,
+per-instrument effects or `reverb` take a per-track stem path that
+mirrors the Python mixer (equal-power pan, per-track then master
+effects, FFT-convolution reverb, normalize to 0.95); the C++ output
+matches Python with 0 LSB difference on the feature tests, MLIR within
+the 3 LSB test budget (see
+[../architecture/DECISIONS.md](../architecture/DECISIONS.md), ARCH-011).
+The C++ backend uses this renderer for every program (0 LSB on every
+bundled example); MLIR keeps its single-buffer path for the others. Only
+`--renderer sf2` is Python-only: `--backend cpp`/`mlir` with it fails
+with `error: --renderer sf2 is not supported by --backend cpp; use
+--backend python`. The v2 timing features need no backend work: the
+semantic stage resolves them into absolute event times.
 
 ## 3.9 MIDI Export
 
@@ -244,6 +343,22 @@ audio signal processing; this is a property of the MIDI format, not an
 exporter limitation. See
 [../architecture/06_COMPILER_ARCHITECTURE.md §5](../architecture/06_COMPILER_ARCHITECTURE.md)
 for the byte-level writer details.
+The mixing statements of §3.13 (`eq`, `compress`, `duck`, `master`)
+are not exported either, for the same reason: the MIDI file carries the
+notes, and the mix is a property of the rendered audio.
+
+A tempo ramp becomes a staircase of tempo meta-events, one every 1/16
+note across the ramp. Each step holds its average tempo (its beats over
+its exact duration), so every step boundary falls on the exact ramp
+time and the file lasts as long as the audio; only the microsecond
+rounding of the tempo event remains.
+
+Notes with `vib` or `bend` become pitch-bend messages, sampled every
+10 ms over the note and reset to center at its note-off. Such a channel
+first sets its pitch-bend range (RPN 0) at tick 0 to the largest bend
+plus vibrato depth, rounded up, at least 2 semitones. `--renderer sf2`
+sends the same bends to the synthesizer. Pitch bend is per channel, so
+notes sounding together on that channel share the bend.
 
 ## 3.10 Chord Sheets
 
@@ -301,3 +416,606 @@ becoming its own uniquely-named instrument/pattern pair, layered
 together) with the same `--backend`/`--export-midi`/`-o` flags as
 `tune.py`, plus `--to-tune` to print the generated Tune source without
 compiling it.
+
+## 3.11 v2 Arrangement Extensions
+
+All v2 syntax is optional. A program that uses none of it means exactly
+what it meant in v1 and renders the same samples. Bars are 1-based;
+beats count quarter notes from 0, as before.
+
+### Tempo map: `tempo <bpm> at [bar] <pos>`
+
+```
+tempo 106            # plain: tempo at beat 0 (several plain tempos: last wins)
+tempo 96 at bar 33   # step change at the start of bar 33
+tempo 90 at 128      # step change at absolute beat 128
+```
+
+Changes are step changes, sorted by position; at the same position the
+later line wins. Every event gets `start_sec`/`dur_sec` from the map, so
+a note that crosses a change is timed piecewise. A `strum`'s `delay` is
+in seconds and is converted with the tempo in force at the strum.
+
+### Tempo ramps: `accel`, `rit`, `tempo A to B`
+
+```
+accel to 132 over 2 bars at bar 3          # from the tempo in force up to 132
+rit to 70 over 8 beats at 56               # down to 70 over 8 beats from beat 56
+tempo 96 to 120 over 4 bars at bar 9       # names both ends
+tempo 132 to 70 from bar 7 to bar 9        # same, by start and end position
+song {
+  verse
+  rit to 60 over 1 bar                     # in a song: starts at the cursor
+  outro
+}
+```
+
+`accelerando` and `ritardando` are accepted as long forms of `accel` and
+`rit`. A ramp without `at` starts at beat 0 (top level) or at the song
+cursor (inside `song`, where `at` / `from` are not allowed). `over N bars`
+counts bars through the time-signature map from the ramp's start, so a
+ramp may cross a `time` change. After the ramp the tempo stays at its
+target until the next change.
+
+**Timing.** The tempo changes evenly per beat: over a ramp of `L` beats
+from `p0` to `p1` bpm starting at beat `b0` and second `t0`,
+`bpm(b) = p0 + (p1 - p0)(b - b0)/L`, and a beat lasts `60 / bpm(b)`
+seconds, so a note at beat `b` starts at the exact integral
+
+```
+t(b) = t0 + 60 L / (p1 - p0) * ln(bpm(b) / p0)
+```
+
+The whole ramp takes `60 L ln(p1/p0) / (p1 - p0)` seconds. With
+`p1 = p0` it is a plain tempo change. Note starts and lengths (ties and
+tuplets included), `play ... at`, sections, automation and fade
+positions in bars or beats all go through this formula, so every
+backend gets the same seconds and sample positions. `strum` delays and
+`humanize` timing stay in seconds inside a ramp; vibrato and bends are
+in seconds or note fractions already and are unaffected.
+
+**Rules.** Ramps may touch (one ends where the next starts) but not
+overlap. A step `tempo ... at` may sit on a ramp's start (`accel`/`rit`
+then start from it) or its end (the tempo jumps after the ramp), not
+inside it. `accel` must raise and `rit` must lower the tempo in force.
+Errors name the line and the positions:
+
+```
+SemanticError at line 12: tempo change at bar 5 falls inside the tempo ramp
+from bar 3 to bar 7 (line 9); move it to the ramp's start or end
+```
+
+### Time signatures: `time N/D [at bar B]`
+
+```
+time 3/4              # at beat 0 (default 4/4)
+time 6/8 at bar 17    # must start on a bar boundary
+```
+
+`D` must be a power of two. A bar holds `N * 4 / D` beats. Changes must
+be in increasing bar order. The signature has no effect on the sound:
+it sets what `at bar`, section lengths and MIDI time-signature events
+mean. Top-level `time ... at` cannot be mixed with `time` inside `song`.
+
+### Ties: `~`
+
+```
+note C4 : 2 ~
+note C4 : 1/2        # one C4 event of 2.5 beats
+chord [C4, Eb4] : 4 ~
+chord [C4, Eb4] : 4  # each tied pitch continues
+```
+
+A tied pitch must be played by the next pitched statement (a `rest`
+before it is an error), with the same velocity. Ties carry across
+`repeat` and `use` boundaries. A tie left open at the end of a pattern
+is an error ("tie dangles at the end of pattern").
+
+### Tuplets: `tuplet N:M { ... }`, `triplet { ... }`
+
+```
+tuplet 3:2 { note C4 : 1/2  note D4 : 1/2  note E4 : 1/2 }   # 3 notes in 1 beat
+triplet { note C4 : 1  note D4 : 1  note E4 : 1 }             # = tuplet 3:2 (2 beats)
+```
+
+Every duration inside is scaled by `M/N`, using exact fractions, so a
+triplet of 1-beat notes starts at beats 0, 2/3 and 4/3 exactly. Tuplets
+nest.
+
+### Pattern reuse: `use <pattern> [transpose n] [@ v]`
+
+```
+pattern riff { note C4 : 1/2  note Eb4 : 1/2 }
+pattern line {
+  use riff
+  use riff transpose -2 @ 0.8   # semitones; velocity multiplier
+}
+```
+
+`use` inlines the named pattern at the cursor and advances by its
+length. Transposition works on MIDI numbers, so `transpose 2` on `C4`
+gives exactly the frequency of `D4`. A transposed pitch must stay in
+MIDI 0..127. A pattern that uses itself, directly or through others, is
+an error ("pattern cycle: a -> b -> a").
+
+### Play options: `play <inst> <pattern> [at [bar] p] [transpose n] [repeat k] [@ v]`
+
+```
+play bass bassline at bar 9 transpose -2 repeat 4 @ 0.9
+```
+
+`at` sets the start (default beat 0), `repeat` plays the pattern `k`
+times back to back, and `@` multiplies every velocity. `transpose` is an
+error on a `kit` instrument.
+
+### Sections and song
+
+```
+section intro bars 4 { play pad pad_line }
+section chorus {                 # only play lines; `at` is relative to the section
+  play drums beat repeat 8
+  play bass bassline at bar 2
+}
+song {
+  intro
+  chorus
+  chorus transpose 2             # transposes pitched plays (kit plays are not transposed)
+  tempo 96                       # tempo change at the song cursor
+  time 3/4                       # time change at the song cursor
+  chorus repeat 2
+}
+```
+
+A section's length is `bars N` when given, else its longest play
+rounded up to whole bars of the time signature at its start. The song
+lays sections end to end from beat 0. Top-level `play` lines still run
+at their own `at` and layer with the song. At most one `song` block is
+allowed; a section that the song never names is checked but not played.
+
+### Instrument options: `gain`, `pan`, `program`, `kit`
+
+```
+instrument bass  = square envelope 0.005 0.05 gain 0.8 pan -0.2 program 34
+instrument drums = kit gain 0.9
+```
+
+Options follow the waveform in any order, each at most once.
+
+| Option | Range | Default | Meaning |
+|---|---|---|---|
+| `gain` | `>= 0` | 1.0 | amplitude multiplier for the instrument |
+| `pan` | -1 (left) .. 1 (right) | 0.0 | equal-power stereo position |
+| `program` | integer 1..128 | none | General MIDI program (1-based, as in GM charts); for `kit` the GM drum kit. Only the MIDI export and SoundFont renderer use it |
+| `tune` | a pitch name (`D4`, `Cs4`, ...) | `Cs4` (277.18 Hz) | `kit` only: treble-drum pitch of the tabla and mridangam pieces (see below) |
+
+Any `pan` other than 0 makes the output WAV stereo. A `kit` instrument
+cannot take an `envelope`. `tune` on a tonal instrument is a
+`SemanticError` (`tune applies only to a kit instrument`); `tune`
+followed by a number or given twice is a `ParseError`.
+
+### Drum hits: `hit <piece> | hit [<piece>, ...]`
+
+```
+instrument drums = kit
+pattern beat {
+  repeat 2 {
+    hit [kick, hihat] : 1/2
+    hit hihat : 1/2
+    hit [snare, hihat] : 1/2 @ 0.9
+    hit hihat : 1/2
+  }
+}
+play drums beat repeat 8
+```
+
+Pieces and their General MIDI notes: `kick` 36, `rim` 37, `snare` 38,
+`clap` 39, `hihat` 42, `pedalhat` 44, `lowtom` 45, `openhat` 46,
+`midtom` 47, `crash` 49, `hitom` 50, `ride` 51, `tambourine` 54,
+`cowbell` 56, `shaker` 82. The duration only advances the cursor: each
+hit rings for its synthesized sample's natural length. `hit` is legal
+only in patterns played by a `kit` instrument, and a `kit` instrument
+can play only `hit` (and `rest`) statements. An unknown piece is a
+`SemanticError` with the line number and the list of valid pieces.
+
+### Tabla and mridangam pieces
+
+The same `kit` plays 12 strokes of the tabla and the mridangam. They are
+synthesized as decaying modal partials of a tuned membrane, plus an
+optional pitch glide (the bass head's "wah") and optional filtered
+noise for the finger slap (recipes in `src/indian_kit.py`). `T` is the
+`tune` pitch (treble head, default `Cs4`); the bass head sits at `0.4 T`.
+
+| Piece | Drum | Sound | Length | Synthesis | GM note |
+|---|---|---|---|---|---|
+| `na` | tabla dayan | sharp rim stroke | 0.6 s | partials 1, 2.01, 3.02, 4.05 x T + slap noise | 65 Low Timbale |
+| `tin` | tabla dayan | open ringing stroke | 0.9 s | partials on T, long decay | 63 Open Hi Conga |
+| `tun` | tabla dayan | open centre stroke | 1.1 s | strong fundamental T, longest ring | 60 Hi Bongo |
+| `ge` | tabla bayan | open bass, pitch rises | 0.8 s | glide 0.85 to 1.2 x bass over 0.09 s + soft noise | 64 Low Conga |
+| `ka` | tabla bayan | closed bass slap | 0.08 s | short bass partial + noise | 62 Mute Hi Conga |
+| `dha` | both | `na` + `ge` | 0.8 s | `na` partials + `ge` glide | 66 High Timbale |
+| `dhin` | both | `tin` + `ge` | 0.9 s | `tin` partials + `ge` glide | 61 Low Bongo |
+| `tha` | mridangam left | short bass slap | 0.2 s | bass partials 1, 1.6 | 41 Low Floor Tom |
+| `thom` | mridangam left | open bass, pitch falls | 0.7 s | glide 1.1 to 1.0 x bass over 0.05 s | 43 High Floor Tom |
+| `nam` | mridangam right | rim stroke | 0.7 s | partials 1, 2, 3.01, 4.02 x T + slap noise | 65 Low Timbale |
+| `dheem` | mridangam right | open ringing stroke | 1.0 s | partials on T, long decay | 63 Open Hi Conga |
+| `chapu` | mridangam right | ringing harmonic | 0.7 s | loudest partial at 3 T | 67 High Agogo |
+
+```
+instrument tabla     = kit tune D4         # dayan at D4, bayan at 0.4 x D4
+instrument mridangam = kit tune G3 pan 0.3
+pattern theka { hit dha : 1/2  hit dhin : 1/2  hit [ka, tin] : 1/2  hit na : 1/2 }
+```
+
+- `tune` changes only these 12 pieces; `kick`, `snare` and the other
+  drum-kit pieces in the same `kit` sound the same with or without it.
+- Python, C++ and MLIR give the same samples (0 LSB in the tests).
+- General MIDI has no tabla or mridangam, so the MIDI export and the
+  SoundFont renderer send the closest GM hand drums from the table, on
+  channel 10 like the other kit pieces. `tune` and the `ge`/`thom`
+  glides are not sent. Several kits may play together only if they share
+  one `program` (all kits use one MIDI channel).
+- Recorded tabla (SoundFont renderer only): when `setup.sh` has
+  downloaded the Deolekar tabla strokes dataset (CC-BY-4.0) into
+  `samples/tabla_deolekar/`, `--renderer sf2` plays `na`, `tin`, `tun`,
+  `ge`, `ka`, `dha` and `dhin` from those recordings, pitch-shifted to the
+  kit's `tune` (velocity scales the level, `gain`/`pan`/effects/mixing
+  apply as to the rest of the kit). The mridangam strokes keep their GM
+  notes. Without the samples, or with `TUNE_TABLA_SAMPLES=0`, the GM hand
+  drums play. The MIDI file and the synth backends are not affected
+  (docs/architecture/SOUNDFONT.md, section 4.2).
+
+### Per-instrument effects and reverb
+
+```
+effect delay 0.25 0.3                # whole mix, as in v1
+effect reverb 1.8 0.25 on pad        # only on instrument `pad`
+effect lowpass 2000 on pad
+```
+
+Each instrument's effects run on its own part in declaration order,
+before panning. The master chain then runs on the mix (per channel in
+stereo). `reverb <decay_sec> <mix>` convolves with a fixed, seeded
+exponentially decaying noise impulse response, so it is deterministic;
+it lengthens the buffer by `decay_sec`.
+
+## 3.12 Expressive Pitch and Timing
+
+### Vibrato: `vib <rate> <depth> [delay <sec>]`
+
+```
+instrument flute = sine vibrato 5.5 0.2 delay 0.15
+pattern m { note E4 : 1/2 vib 6 0.3  note G4 : 1 vib 0 0 }
+```
+
+`rate` is in Hz, `depth` in semitones (peak), `delay` in seconds from
+the note's onset (default 0). On an `instrument` line it is the default
+for every pitched event of that instrument (notes, chords, strums,
+slides); a note's own `vib` replaces it, and `vib 0 0` turns it off for
+that note. The pitch offset is `depth * sin(2*pi*rate*(t - delay))` for
+`t >= delay`, else 0.
+
+### Bend curves: `bend [t:s, ...]`, `bend [+|-]s`
+
+```
+note A4 : 1 bend [0:-1, 0.25:0]        # scoop up into A4
+note B4 : 1 bend [0:0, 0.6:0, 1:-1]    # fall at the end
+note G4 : 1 bend +2                    # = bend [0:0, 1:2]
+```
+
+`t` is a fraction of the note (0..1, strictly increasing), `s` is
+semitones from the written pitch. The offset is piecewise linear
+through the points and holds the first value before the first point and
+the last value after the last one. With `vib` too, the offsets add.
+
+### Sound
+
+For a note of `n` samples, `T = n/sr` and `u = t/T`, the frequency is
+`f(t) = base(t) * 2^((bend(u) + vib(t))/12)`, where `base` is the note's
+frequency (or the `slide` ramp). The phase is the integral of the
+frequency: the running sum of `f/sr`, sample by sample, so the pitch
+moves without clicks. The Python, C++ and MLIR backends compute the
+same sum in the same order (C++ 0 LSB, MLIR within 3 LSB of Python).
+
+### Humanize: `humanize [timing <t> [ms|s]] [velocity <v>] [seed <n>] [on <inst>]`
+
+```
+humanize timing 8 ms velocity 0.08 seed 7     # every instrument
+humanize timing 4 ms on drums                 # replaces it for `drums`
+```
+
+Each sounding note and drum hit moves by `timing * u1` seconds and its
+velocity is scaled by `1 + velocity * u2`, where `u1`, `u2` in [-1, 1)
+come from a fixed integer hash (splitmix64) of the seed, the track, the
+event's order in the track and the channel (timing or velocity). The
+same program renders the same way on every machine. A moved event never
+starts before beat 0 nor before an event written earlier; notes written
+at the same time may swap order. Humanize is applied during semantic
+analysis, so every backend and the MIDI export see the same times.
+
+## 3.13 Mixing and Mastering
+
+Without these statements a render is the plain sum of the tracks, peak
+normalized to 0.95. The mixing statements add a studio stage: each
+instrument can get EQ, a compressor and a sidechain duck, and `master`
+replaces the peak normalize with a mastering chain that sets the
+loudness of the song. All four are top-level statements, written
+anywhere in the program; their order only matters for EQ bands, which
+run in the order written. The Python, C++ and MLIR backends and
+`--renderer sf2` apply the same processing; MIDI export ignores it
+(§3.9).
+
+### Signal flow
+
+```
+track: synth -> effect ... on <inst> -> eq bands -> compress -> duck
+       -> pre-fader sends -> volume automation -> post-fader sends -> pan
+bus:   sum of its sends -> bus effects -> return (centered)
+mix:   sum of tracks, then bus returns -> master effects -> master bus
+master bus: trim to -20 LUFS -> eq bands -> multiband -> glue compress
+            -> saturation -> width -> loudness gain -> lookahead limiter
+            -> master volume automation -> true-peak trim
+```
+
+Without a master bus, the mix is peak normalized to 0.95 as before.
+
+### `eq <band> <freq> [gain <dB>] [q <q>] [on <inst>]`
+
+```
+eq highpass 40 on bass                 # cut rumble below 40 Hz
+eq peak 250 gain -2 q 1.2 on bass      # take out mud
+eq highshelf 8000 gain 2 on keys       # air
+eq lowshelf 90 gain 1                  # no target: master bus
+```
+
+| Band | Gain | Meaning |
+|---|---|---|
+| `highpass` | none | 12 dB/octave high-pass; `q` sets the resonance (0.7071 = Butterworth) |
+| `lowpass` | none | 12 dB/octave low-pass |
+| `lowshelf` | required | boost or cut below `freq`; half the gain at `freq` |
+| `highshelf` | required | boost or cut above `freq`; half the gain at `freq` |
+| `peak` | required | bell around `freq`, bandwidth from `q` (higher = narrower) |
+
+Each band is an RBJ-cookbook biquad. `freq` is 10 to 20000 Hz, `gain`
+-24 to 24 dB, `q` 0.1 to 10 (default 0.7071). Several bands on one
+instrument run in the order written.
+
+### `compress <opt>* [on <inst>]`
+
+```
+compress threshold -20 ratio 4 attack 5 ms release 120 ms makeup 2 on bass
+compress threshold -12 ratio 2           # no target: master glue compressor
+```
+
+| Option | Range | Default | Meaning |
+|---|---|---|---|
+| `threshold` | -60 to 0 dB | -18 | level where compression starts |
+| `ratio` | 1 to 50 | 3 | dB in per dB out above the threshold |
+| `attack` | 0 to 1 s | 10 ms | how fast gain reduction starts |
+| `release` | 1 ms to 5 s | 100 ms | how fast it recovers |
+| `knee` | 0 to 24 dB | 6 | soft-knee width around the threshold |
+| `makeup` | -24 to 24 dB | 0 | gain added after compression |
+
+Times take `ms` or `s` (default seconds; `attack 5` is an error with a
+"did you mean 5 ms?" hint). The detector is the peak of all channels of
+the track, so a stereo stem is compressed linked. One `compress` per
+instrument and one for the master bus.
+
+### `duck from <key> [<piece> | [<piece>, ...]] <opt>* on <inst>`
+
+```
+duck from drums kick depth 6 release 90 ms on bass
+duck from drums [kick, snare] depth 3 on pad
+duck from vocal depth 4 on gtr
+```
+
+Lowers `<inst>` while `<key>` plays: a compressor on `<inst>` whose
+detector is the key instrument's dry synth signal (note velocities and
+`gain`, no effects). With a kit key, the piece names restrict the key to
+those pieces. Options are those of `compress` without `makeup`, plus
+`depth` (0.1 to 48 dB, default 6): the most the duck can reduce. Defaults
+for a duck: threshold -24, ratio 10, attack 1 ms, release 120 ms, knee 6.
+An instrument cannot duck from itself; one `duck` per instrument.
+
+### `master [<preset>] <opt>*`
+
+```
+master pop
+master default loudness -12 ceiling -0.5 width 1.2
+master loud
+master pop multiband 1 drive 6
+```
+
+| Preset | EQ | Glue compressor | Saturation | Width | Loudness | Ceiling |
+|---|---|---|---|---|---|---|
+| `default` | high-pass 25 Hz | -16 dB, 1.5:1, 30/250 ms | off | 1.0 | -14 LUFS | -1 dBFS |
+| `pop` | high-pass 30, low shelf 90 +1.5, peak 300 -1.5, peak 3k +1, high shelf 10k +2 | -14 dB, 2:1, 20/150 ms | off | 1.15 | -11 LUFS | -1 dBFS |
+| `loud` | as `pop` | as `pop` | drive 12 dB | 1.15 | -9 LUFS | -1 dBFS |
+| `clean` | none | none | off | 1.0 | -14 LUFS | -1 dBFS |
+
+`master` alone is `master default`. Options override the preset:
+`loudness` (-40 to -6 LUFS), `ceiling` (-12 to 0 dBFS), `width` (0 to 3;
+0 = mono, 1 = unchanged), `lookahead` (0.5 to 50 ms, default 5 ms),
+`release` (5 ms to 2 s, limiter release), `drive` (0 to 24 dB, soft
+saturation drive; 0 = off) and `multiband` (1 = on, 0 = off; no preset
+turns it on). Master-bus `eq` and `compress`
+lines add to the preset's EQ and replace its compressor; without a
+`master` line they use a plain chain (no EQ, no compressor, width 1,
+-14 LUFS, -1 dBFS).
+
+The master bus works in these steps:
+
+1. Trim: scale the mix to -20 LUFS, so the glue compressor's threshold
+   means the same for quiet and loud arrangements.
+2. EQ bands, then the multiband compressor (if on), then the glue
+   compressor (linked over L and R).
+   The multiband compressor splits the mix at 200 Hz and 2.5 kHz with
+   Linkwitz-Riley 4th-order crossovers (two Butterworth biquads in
+   series per side; the low band also passes a 2.5 kHz allpass so the
+   three bands are in phase). Each band has its own compressor: low
+   -24 dB 3:1 30/200 ms, mid -28 dB 2:1 15/150 ms, high -30 dB 2:1
+   5/100 ms, knee 6 dB. The bands sum back; while no band compresses,
+   the sum is an allpass of the input, so the magnitude response is flat.
+3. Saturation (if `drive` > 0): a cubic soft clipper per sample,
+   `u = clamp(x*k, -1.5, 1.5)`, `y = (u - 4/27*u^3) / k` with
+   `k = 10^(drive/20)`. Small signals pass at unity gain; peaks are
+   rounded off smoothly, so the limiter after it needs less gain
+   reduction. There is no oversampling: harmonics of content above
+   7.35 kHz alias. An 18 kHz Butterworth lowpass after the saturator
+   removes what lands near Nyquist, where it would raise inter-sample
+   peaks.
+4. Width (stereo only): mid `M = (L+R)/2` and side `S = (L-R)/2`, side
+   scaled by `width`. The mono sum `L+R` does not change.
+5. Loudness: integrated loudness per ITU-R BS.1770-4 (K-weighting,
+   400 ms blocks with 75 % overlap, -70 LUFS absolute and -10 LU
+   relative gates). The gain to the target is applied, the limiter runs,
+   and the gain is re-aimed and the limiter run again (4 passes), since
+   the limiter lowers loudness.
+6. Limiter: lookahead brickwall limiter on the peak of both channels,
+   with a true-peak detector (8x oversampling with a 128-tap windowed
+   sinc). The sample peak never passes the ceiling.
+7. Master volume automation (`automate` / `fade` without `on`), after
+   the loudness is set, so a fade-out does not change the loudness gain.
+8. True-peak check: the detector runs once more on the limited output.
+   If the true peak is above the ceiling minus 0.4 dB, the whole output
+   is scaled down to that level, so inter-sample peaks stay under the
+   ceiling too.
+
+The result lands within about 0.1 LU of the target when the limiter
+does little; a heavily limited song lands up to about 0.5 LU under it,
+because of the true-peak trim. A program too short to measure (under
+400 ms) or silent keeps a loudness gain of 1.
+
+`master loud` against `pop` pushed to the same target, on
+`examples/songs/kangal_irandal_full.tune` (mix before the master): pop
+at `loudness -9` lands at -9.6 LUFS with the limiter taking up to 9.7 dB
+off the peaks; `loud` lands at -9.4 LUFS with at most 3.6 dB of limiting
+and a 0.2 dB lower crest factor, true peak -1.36 dBTP. The multiband
+compressor changed loudness and crest by under 0.05 dB on that song and
+added limiting, so `loud` leaves it off.
+
+### `automate volume [<pos>: <level>, ...] [on <inst>]`
+
+```
+automate volume [bar 1: -inf, bar 3: 0 dB] on keys      # swell in over two bars
+automate volume [8: 0 dB, 10: -6 dB, 4.5 s: -6 dB, 5 s: 0 dB] on lead
+automate volume [bar 9: 0 dB, bar 11: -12 dB]           # no target: the master
+```
+
+A volume curve through the listed points. A position is `bar <n>`
+(1-based, fractions allowed), `<x> s` or `<x> ms` (seconds from the song
+start), or a plain number (beats from the start); bars and beats follow
+the tempo map and time signatures. A level is in dB (`dB` optional) or
+`-inf` (silence): -96 to 12 dB on an instrument, -96 to 0 dB on the
+master. Points must be in time order; one point is a constant level.
+
+Between two points the level moves linearly in dB, so a ramp sounds even.
+A ramp to or from `-inf` moves linearly in gain instead (a dB ramp never
+reaches silence). Before the first point the first level holds; after
+the last point the last level holds.
+
+On an instrument the curve runs after its `eq`, `compress` and `duck`,
+before the pan. Without `on` it is master automation: after the limiter
+and the loudness gain, before the true-peak trim; without a `master`
+line it runs before the peak normalize. Several `automate` / `fade`
+lines on one target are allowed if their time ranges do not overlap.
+
+### `fade in|out <length> bars|beats|s|ms [at <pos>] [on <inst>]`
+
+```
+fade in 2 bars on pad          # from the song start
+fade out 4 bars                # the last four bars of the song, on the master
+fade out 3 s at bar 31 on lead
+```
+
+Shorthand for `automate volume`: `fade in` goes from `-inf` to 0 dB,
+`fade out` from 0 dB to `-inf`, both linear in gain. `at` sets the start
+(same positions as `automate`). Without `at`, a fade in starts at the
+song start and a fade out ends at the song end (the end of the last
+`play`). After a fade out the level stays at silence, which also cuts
+the effect tails that ring past the song end.
+
+### `bus <name> = <effect> <args...>` and `send <inst> to <bus> [<level> [dB]] [pre]`
+
+```
+bus room = reverb 1.8 1.0
+effect lowpass 4000 on room          # more effects on the bus, in order
+bus echo = delay 0.45 0.35
+send keys to room -8 dB
+send lead to room -10 dB
+send lead to echo -12 dB pre
+```
+
+A bus is a shared effect: tracks send a copy of their signal to it, the
+copies sum, the bus effects run on the sum once, and the result returns
+to the mix. One reverb bus places several instruments in the same room
+and costs one reverb instead of one per track. The bus effects are the
+`effect` ones (§3.3, §3.11), with the same arguments; `effect ... on
+<bus>` adds more. A `reverb` on a bus uses its mix argument as given, so
+`1.0` makes the return wet only (the dry signal reaches the mix through
+the track). A `delay` on a bus returns the echoes only, the first one at
+the feedback level.
+
+The send level is -60 to 12 dB (default 0 dB). A send is post-fader by
+default: it takes the track after its volume automation, so a fade
+also fades what the track sends. `pre` takes the track before the
+automation, so the bus keeps the signal while the track fades (a reverb
+that stays after the dry sound goes). Both are taken before the pan;
+the return is centered (equal-power pan 0 in a stereo mix). Returns are
+added in declaration order after the tracks, before the master effects
+and the master bus. Every bus needs at least one send; a bus cannot
+have an instrument's name; one send per instrument and bus.
+`--renderer sf2` runs each bus per channel and returns it at gain 1 on
+both channels.
+
+### Tutorial: mixing a song
+
+Start from an arrangement with drums, bass, keys and a pad
+(`examples/features/mixing.tune`). Render it first with no mixing
+statements: everything is summed and normalized, the kick and the bass
+fight in the low end, and the song is quieter than commercial releases.
+
+1. Clean the low end. Every part except kick and bass has energy under
+   150 Hz that only adds mud; high-pass them, and the bass at 35 Hz:
+
+   ```
+   eq highpass 35 on bass
+   eq highpass 150 on keys
+   eq highpass 200 on pad
+   ```
+
+2. Carve space. A small cut where the bass is boxy (200-300 Hz) and a
+   lift on top of the keys:
+
+   ```
+   eq peak 250 gain -2 q 1.2 on bass
+   eq highshelf 6000 gain 2 on keys
+   ```
+
+3. Control dynamics. A compressor holds the bass at an even level:
+
+   ```
+   compress threshold -20 ratio 4 attack 5 ms release 120 ms makeup 2 on bass
+   ```
+
+4. Make the kick punch through. Duck the bass on the kick only, and the
+   pad a little on every kick:
+
+   ```
+   duck from drums kick depth 6 release 90 ms on bass
+   duck from drums kick depth 3 on pad
+   ```
+
+5. Master. `master pop` sets loudness near -11 LUFS with a -1 dBFS
+   ceiling, a gentle smile EQ and a slightly wider image:
+
+   ```
+   master pop
+   ```
+
+Compare the two renders at the same playback level. If the mastered one
+sounds squashed, lower `loudness` (for example `master pop loudness
+-13`); if the stereo image feels thin in mono, keep `width` at 1.
+`examples/songs/kangal_irandal_full.tune` uses the same steps on a full
+arrangement, plus a shared reverb bus, an intro swell, a fade-out and
+`master loud` (see `examples/features/automation.tune` for a short
+example of automation and buses).

@@ -1,0 +1,23 @@
+# Feature demo: tempo ramps (accelerando and ritardando).
+# A ramp changes the tempo evenly per beat from its start to its end,
+# so every note inside it lands at its exact time. `accel` / `rit`
+# start from the tempo in force; `tempo A to B` names both ends.
+tempo 90
+
+instrument drums = kit
+instrument bass  = saw envelope 0.005 0.08 gain 0.7
+instrument lead  = triangle envelope 0.01 0.15 gain 0.5
+
+pattern beat { hit kick : 1/2  hit hihat : 1/2  hit snare : 1/2  hit hihat : 1/2 }
+pattern line { note A2 : 1  note A2 : 1/2  note C3 : 1/2  note E3 : 1  note G2 : 1 }
+pattern tune { note A4 : 1/2  note C5 : 1/2  note E5 : 1  note D5 : 1/2  note C5 : 1/2
+               note A4 : 1 }
+
+# bars 1-2 at 90 bpm, speed up to 132 over bars 3-4, hold for bars 5-6,
+# then slow down to 70 over the last two bars
+accel to 132 over 2 bars at bar 3
+tempo 132 to 70 from bar 7 to bar 9
+
+play drums beat repeat 16
+play bass line repeat 8
+play lead tune repeat 8

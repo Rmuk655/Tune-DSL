@@ -56,17 +56,18 @@ tempo 120 instrument lead = sine
 parse error: ParseError at 1:11: expected NEWLINE, got INSTRUMENT ('instrument')
 ```
 
-**A feature/backend mismatch** — `slide` on a backend that doesn't
-support it:
+**A renderer/backend mismatch** — the SoundFont renderer on a backend
+that doesn't run it (every language feature, including `slide`, now
+renders on all three backends; only `--renderer sf2` is Python-only):
 
 ```bash
-python3 tune.py examples/slide_strum_demo.tune --backend cpp
+python3 tune.py examples/slide_strum_demo.tune --backend cpp --renderer sf2
 ```
 ```
-error: the C++ backend does not yet support `slide` (frequency glide) -- use --backend python for programs that use slide
+error: --renderer sf2 is not supported by --backend cpp; use --backend python
 ```
 
-This is a deliberate hard failure, not a silent feature drop — see
+This is a deliberate hard failure, not a silent fallback — see
 [DECISIONS.md, ARCH-004](../architecture/DECISIONS.md#arch-004-hard-error-not-silent-feature-drop-for-backend-gaps).
 
 ## 12.5 Anticipated Questions
@@ -109,15 +110,18 @@ variable. This is a scope decision, not an oversight — see
 [05_LANGUAGE_EVOLUTION.md](../language/05_LANGUAGE_EVOLUTION.md) for
 what a generative/parametric v2 extension would need to add.
 
-**Q: Why do the C++ and MLIR backends reject `slide` and per-instrument
-`envelope` instead of just ignoring them?**
-Because silently ignoring a feature would produce audio that compiles
-and runs but doesn't match what the same source renders as on the
-Python backend — the worst kind of bug, since nothing about it looks
-wrong until you listen closely or diff the output. An explicit,
-actionable error (naming the exact unsupported feature and pointing at
-`--backend python`) was judged strictly better than a backend that's
-quietly wrong for a subset of valid programs.
+**Q: Do the C++ and MLIR backends support `slide`, per-instrument
+`envelope` and the v2 mixing features?**
+Yes, since 2026-12-11. Earlier they rejected `slide`, `envelope`,
+`pan`/stereo, `kit`, per-instrument effects and `reverb` with an
+explicit error naming the feature and pointing at `--backend python`,
+because silently ignoring a feature would produce audio that compiles
+and runs but doesn't match the Python backend (ARCH-004). Both backends
+now render all of them: C++ through one renderer, used for every
+program, that matches Python with 0 LSB difference on every bundled
+example (the old single-buffer C++ template and its one-sample
+`-ffast-math` edge flips were removed), MLIR within the 3 LSB parity budget (bit-exact on its stem path). See
+[DECISIONS.md, ARCH-011](../architecture/DECISIONS.md).
 
 **Q: Does the chord-sheet format reproduce a specific recording?**
 No, and the code says so directly: a chord symbol carries harmony, not
@@ -143,11 +147,11 @@ three backends to be diffable against each other at all.
 
 ## 12.6 What's Genuinely Unfinished
 
-Stated plainly, not hidden in a corner: `slide` and per-instrument
-`envelope` overrides are Python-backend-only (§12.5 above explains why
-this fails loudly rather than silently); the MLIR backend needs a real,
-version-pinned external toolchain that may not be present on a given
-machine (the test suite and CLI both detect this and skip/fail
-cleanly — see [TEST_MATRIX.md](../testing/TEST_MATRIX.md)). Neither is
-a silent correctness gap; both are documented, detected, and reported
-clearly at the point they'd matter.
+Stated plainly, not hidden in a corner: the SoundFont renderer
+(`--renderer sf2`) runs on the Python backend only and fails loudly on
+the others; the MLIR backend needs a real, version-pinned external
+toolchain that may not be present on a given machine (the test suite
+and CLI both detect this and skip/fail cleanly — see
+[TEST_MATRIX.md](../testing/TEST_MATRIX.md)). Neither is a silent
+correctness gap; both are documented, detected, and reported clearly
+at the point they'd matter.

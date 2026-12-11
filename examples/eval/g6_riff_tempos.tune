@@ -1,0 +1,43 @@
+# Transcription eval g6: the same 8-bar riff, rendered by eval_transcription.py
+# at each tempo below (the `tempo` line is replaced per run).
+# Original riff written for the eval suite.
+# eval-tempos: 60,85,106,128,150,174
+# eval-stems: melody=lead bass=bass
+tempo 106
+time 4/4
+
+instrument lead = square program 28 gain 0.8
+instrument bass = saw program 34
+
+pattern riff {
+  repeat 4 {
+    note E4 : 1/2
+    note G4 : 1/2
+    note A4 : 1
+    note G4 : 1/2
+    note E4 : 1/2
+    note D4 : 1
+    note E4 : 1/2
+    note G4 : 1/2
+    note A4 : 1/2
+    note C5 : 1/2
+    note B4 : 1
+    note G4 : 1
+  }
+}
+
+pattern roots {
+  repeat 4 {
+    note E2 : 1
+    note E2 : 1
+    note G2 : 1
+    note A2 : 1
+    note C3 : 1
+    note C3 : 1
+    note D3 : 1
+    note B2 : 1
+  }
+}
+
+play lead riff
+play bass roots

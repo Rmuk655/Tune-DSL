@@ -42,6 +42,14 @@ sudo apt install g++          # Debian/Ubuntu
 python3 tune.py examples/melody.tune --backend cpp
 ```
 
+`tune.py` compiles the generated file with `g++ -O3 -march=native
+-ffast-math -flto -funroll-loops`. `-ffast-math` only lets glibc's SIMD
+`sin` vectorize the sine note loop; the generated source turns the
+unsafe-math rewrites off for every loop, so the WAV matches the Python
+backend sample for sample with or without the flag. To see what
+vectorizes: `g++ -O3 -march=native -ffast-math -fopt-info-vec-optimized
+-c song.cpp`.
+
 If `g++` isn't found on `PATH`, `tune.py` reports this clearly rather
 than failing with a raw `subprocess` error.
 
@@ -64,7 +72,60 @@ pipeline failing partway through with an opaque `subprocess` error.
 This is the one dependency where the exact major version matters —
 `codegen_mlir.py`'s generated IR is written against MLIR 21's syntax.
 
-## 5. Optional: test suite
+## 5. Optional: SoundFont renderer
+
+Renders through a General MIDI SoundFont instead of the built-in
+waveforms: each instrument plays its GM `program`, a `kit` plays the GM
+drum kit. Only `--backend python` runs it (it is a renderer, not a synth
+backend; the C++ and MLIR backends render every language feature with
+the built-in waveforms); the output WAV is stereo.
+
+```bash
+pip install -r requirements-sf2.txt              # pretty_midi (default TimGM6mb.sf2)
+pip install --no-deps tinysoundfont==0.3.7       # --no-deps: skips the unused pyaudio
+# or, with setup.sh:  EXTRAS=sf2 bash setup.sh
+```
+
+```bash
+python3 tune.py examples/melody.tune --renderer sf2
+python3 tune.py examples/melody.tune --soundfont /path/to/GeneralUser.sf2   # implies sf2
+```
+
+Default soundfont, first match wins: `--soundfont PATH`, then
+`$TUNE_SOUNDFONT`, then `soundfonts/GeneralUser-GS.sf2` (GeneralUser GS
+by S. Christian Collins, about 31 MB; `setup.sh` downloads it unless
+`SOUNDFONT=0`), then `/usr/share/sounds/sf2/FluidR3_GM.sf2`
+(`apt install fluid-soundfont-gm`), then pretty_midi's `TimGM6mb.sf2`.
+A missing package or soundfont file exits with code 1
+and a message naming the fix. Details:
+[../architecture/SOUNDFONT.md](../architecture/SOUNDFONT.md).
+
+Recorded tabla strokes: `setup.sh` also downloads 156 WAVs (about 10 MB)
+of the "Tabla strokes dataset" by S. Deolekar (Zenodo, DOI
+10.5281/zenodo.4327350, CC-BY-4.0) into the gitignored
+`samples/tabla_deolekar/`, md5-checked, resuming where it stopped
+(`TABLA_SAMPLES=0` skips the step). With them, `--renderer sf2` plays
+the tabla strokes from the recordings; `TUNE_TABLA_SAMPLES=0` turns that
+off for one render. Without them the GM hand drums play, after a
+one-line note.
+
+## 5b. Optional: melody salience model (audio transcription)
+
+`transcribe_audio.py` picks the lead melody with the help of the Deep
+Salience "melody2" model (Bittner et al., ISMIR 2017, MIT licence) when
+its weights are there; without them it uses the note-path melody alone.
+The weights (about 1.7 MB, SHA-256 checked) go into the gitignored
+`models/deepsalience/`, read with h5py as plain arrays:
+
+```bash
+pip install -r requirements-transcribe.txt     # includes h5py
+python -m src.melody_salience --download       # melody2.h5 + LICENSE
+python -m src.melody_salience --check          # loads the weights, prints the layer shapes
+```
+
+Details: [../tooling/TRANSCRIPTION.md](../tooling/TRANSCRIPTION.md).
+
+## 6. Optional: test suite
 
 ```bash
 pip install -r requirements-dev.txt   # adds pytest and mido
@@ -88,6 +149,8 @@ python3 tune.py song.tune -o out.wav
 python3 tune.py song.tune --backend cpp
 python3 tune.py song.tune --backend mlir
 python3 tune.py song.tune --export-midi song.mid
+python3 tune.py song.tune --renderer sf2          # GM SoundFont render (stereo)
+python3 tune.py song.tune --stereo                # stereo WAV from the synth
 
 # compile a chord progression to .wav
 python3 chordsheet_cli.py song.guitar

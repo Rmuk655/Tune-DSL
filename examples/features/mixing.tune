@@ -1,0 +1,44 @@
+# Feature demo: the mixing and mastering stage.
+# Per-instrument eq, compress and duck run after the instrument's own
+# effects and before its pan; `master` replaces the peak normalize with
+# eq, glue compression, stereo width, a loudness target and a limiter.
+tempo 104
+
+instrument drums = kit program 1
+instrument bass  = saw envelope 0.005 0.08 gain 0.8 program 39
+instrument keys  = pulse gain 0.45 pan -0.4 program 5
+instrument pad   = saw gain 0.35 pan 0.4 program 89
+
+effect lowpass 1800 on pad
+effect reverb 1.2 0.25 on pad
+
+eq highpass 35 on bass
+eq peak 250 gain -2 q 1.2 on bass
+compress threshold -20 ratio 4 attack 5 ms release 120 ms makeup 2 on bass
+duck from drums kick depth 6 release 90 ms on bass
+
+eq highpass 150 on keys
+eq highshelf 6000 gain 2 on keys
+compress threshold -18 ratio 2.5 on keys
+
+eq highpass 200 on pad
+duck from drums kick depth 3 on pad
+
+master pop
+
+pattern beat {
+  repeat 2 {
+    hit [kick, hihat] : 1/2
+    hit hihat : 1/2
+    hit [snare, hihat] : 1/2 @ 0.9
+    hit hihat : 1/2
+  }
+}
+pattern roots { note C2 : 1  note C2 : 1  note A1 : 1  note A1 : 1  note F1 : 1  note F1 : 1  note G1 : 1  note G1 : 1 }
+pattern stabs { chord [E4, G4, C5] : 2  chord [E4, A4, C5] : 2  chord [F4, A4, C5] : 2  chord [D4, G4, B4] : 2 }
+pattern pads { chord [C3, G3, E4] : 4  chord [F3, C4, A4] : 4 }
+
+play drums beat repeat 2
+play bass roots
+play keys stabs
+play pad pads

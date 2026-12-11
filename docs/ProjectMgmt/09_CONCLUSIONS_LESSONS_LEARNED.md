@@ -47,7 +47,9 @@ code comments record the two concrete traps found:
   comparison at an exact phase tie. This is real, documented, and
   accepted as a tradeoff (see
   [DECISIONS.md, ARCH-002](../architecture/DECISIONS.md#arch-002-ffast-math-for-the-c-hot-loop))
-  rather than papered over.
+  rather than papered over. It was later removed (2026-12-11): the note
+  loop opts out of the unsafe-math rewrites per function and still
+  vectorizes, so the C++ output now matches Python at 0 LSB.
 
 **A "generic" MLIR backend is a genuinely different design problem from
 a "fast" one.** The natural first instinct for compiling N note events

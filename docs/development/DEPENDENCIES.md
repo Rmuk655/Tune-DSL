@@ -9,6 +9,36 @@
 | `mido` | An independent MIDI-file *reader*, used exclusively by the test suite to validate `midi_export.py`'s hand-rolled writer against a library that didn't write the file. Never used to write MIDI in the project itself — keeping the writer and its verification independent is the point. | `pytest tests/test_midi_export.py` only |
 | `pytest` | Test runner. | Running the test suite |
 
+### Optional: SoundFont renderer (`requirements-sf2.txt`)
+
+| Package | Why | Required for |
+|---|---|---|
+| `tinysoundfont` 0.3.7 | The SoundFont synthesizer behind `src/sf2_render.py`. Install with `pip install --no-deps tinysoundfont==0.3.7`: its declared `pyaudio` dependency is sdist-only and only needed for realtime playback (`Synth.start`), which Tune never uses. | `tune.py --renderer sf2`, the GUI's SoundFont renderer |
+| `pretty_midi` | Only as the carrier of the bundled default soundfont `TimGM6mb.sf2` (about 6 MB); no pretty_midi code is called. | The last-resort soundfont when neither GeneralUser GS nor FluidR3_GM is installed |
+
+```bash
+pip install -r requirements-sf2.txt
+pip install --no-deps tinysoundfont==0.3.7
+```
+
+Both are optional: the core compiler stays numpy-only, `sf2_render.py`
+imports `tinysoundfont` lazily, and a missing package gives a clean
+error with the two commands above (exit code 1). The sf2 tests skip
+when they are absent. The default soundfont is GeneralUser GS
+(S. Christian Collins, about 31 MB, free license), which `setup.sh`
+downloads into the gitignored `soundfonts/` folder (`SOUNDFONT=0`
+skips it). Without it, `apt install fluid-soundfont-gm`
+(FluidR3_GM.sf2, about 140 MB) is used when present, then TimGM6mb;
+`TUNE_SOUNDFONT=/path/x.sf2` overrides all of them. See
+[../architecture/SOUNDFONT.md](../architecture/SOUNDFONT.md).
+
+Data, not code: the sf2 renderer's tabla strokes come from the "Tabla
+strokes dataset" by S. Deolekar (Zenodo 2020, DOI 10.5281/zenodo.4327350,
+CC-BY-4.0, https://creativecommons.org/licenses/by/4.0/). `setup.sh`
+downloads takes 01-12 of its 13 classes into the gitignored
+`samples/tabla_deolekar/` with an `ATTRIBUTION.txt`; the WAVs are read
+with the standard `wave` module and numpy only (no new package).
+
 No `requirements.txt` ships with the project; `pip install numpy flask
 mido pytest` covers everything above.
 
@@ -51,6 +81,7 @@ which g++                                         # C++ backend
 which mlir-opt-21 mlir-translate-21 llc-21 gcc     # MLIR backend
 python3 -c "import flask"                        # web GUI
 python3 -c "import pytest, mido"                 # test suite
+python3 -c "import tinysoundfont, pretty_midi"   # optional SoundFont renderer
 ```
 
 `tune.py` and the test suite both detect a missing external tool

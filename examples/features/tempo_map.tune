@@ -1,0 +1,17 @@
+# Feature demo: tempo map. Step changes at a bar and at an absolute beat.
+tempo 120
+tempo 90 at bar 3
+tempo 140 at 16
+
+instrument lead = triangle
+
+pattern run {
+  repeat 12 {                       # 24 beats: 8 at 120, 8 at 90, 8 at 140
+    note C4 : 1/2
+    note E4 : 1/2
+    note G4 : 1/2
+    note C5 : 1/2
+  }
+}
+
+play lead run

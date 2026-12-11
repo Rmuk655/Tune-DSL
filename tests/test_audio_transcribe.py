@@ -97,3 +97,103 @@ def test_events_to_tune_source_includes_honesty_header():
 def test_events_to_tune_source_renders_rests():
     src = events_to_tune_source(120, [(None, 1 / 2, 0.0), ("C4", 1, 0.8)])
     assert "rest : 1/2" in src
+
+# --- added with the polyphonic transcriber (Track T) ---------------------
+
+def test_estimate_tempo_folds_fast_notes_instead_of_clamping_at_240():
+    from audio_transcribe import _estimate_tempo
+    # sixteenth notes at 100 bpm: the old guess said "tempo 240"
+    bpm = _estimate_tempo([0.15] * 16)
+    assert 60 <= bpm <= 180 and bpm != 240
+
+
+def test_fast_melody_tempo_is_tracked_not_240(tmp_path):
+    src = """tempo 100
+instrument lead = triangle
+pattern p {
+  repeat 8 {
+    note C4 : 1/2
+    note D4 : 1/4
+    note E4 : 1/4
+    note G4 : 1/4
+    note E4 : 1/4
+    note D4 : 1/2
+  }
+}
+play lead p
+"""
+    path = _render_tmp_wav(tmp_path, src)
+    tempo, _events = transcribe_to_events(path)
+    assert abs(tempo - 100) <= 2
+
+
+def test_even_sixteenths_never_read_as_240(tmp_path):
+    # a run of identical, unaccented sixteenths has no audible beat level;
+    # any reading in 60-180 is acceptable, the old 240 clamp is not
+    src = """tempo 100
+instrument lead = triangle
+pattern p {
+  repeat 8 {
+    note C4 : 1/4
+    note D4 : 1/4
+    note E4 : 1/4
+    note G4 : 1/4
+  }
+}
+play lead p
+"""
+    path = _render_tmp_wav(tmp_path, src)
+    tempo, _events = transcribe_to_events(path)
+    assert 60 <= tempo <= 180
+
+
+def test_no_spurious_high_pitch_from_edge_lags(tmp_path):
+    # the old autocorrelation picked tiny edge lags and reported notes
+    # like Ds6 on a low melody
+    src = """tempo 100
+instrument lead = sine
+pattern p {
+  note C3 : 1
+  note E3 : 1
+  note G3 : 1
+  note C3 : 1
+}
+play lead p
+"""
+    path = _render_tmp_wav(tmp_path, src)
+    _tempo, events = transcribe_to_events(path)
+    pitched = [freq_to_midi_name for freq_to_midi_name, _d, _v in events if freq_to_midi_name]
+    assert pitched
+    assert all(name[-1] in "234" for name in pitched), pitched
+
+
+def test_low_bass_note_is_detected(tmp_path):
+    src = """tempo 90
+instrument bass = triangle
+pattern p {
+  note E2 : 2
+}
+play bass p
+"""
+    path = _render_tmp_wav(tmp_path, src)
+    _tempo, events = transcribe_to_events(path, tempo_bpm=90)
+    assert "E2" in [p for p, _d, _v in events]
+
+
+def test_float32_and_24bit_wavs_transcribe_like_int16(tmp_path):
+    from audio_io import load_wav_mono, write_wav as write_wav_fmt
+    src = """tempo 120
+instrument lead = sine
+pattern p {
+  note A4 : 1
+  note C5 : 1
+}
+play lead p
+"""
+    path16 = _render_tmp_wav(tmp_path, src)
+    y, sr = load_wav_mono(path16)
+    want = transcribe_to_events(path16, tempo_bpm=120)[1]
+    for fmt in ("float32", "pcm24"):
+        p = os.path.join(tmp_path, f"{fmt}.wav")
+        write_wav_fmt(p, y, sr, fmt=fmt)
+        assert transcribe_to_events(p, tempo_bpm=120)[1] == want
