@@ -51,10 +51,11 @@ def compile_and_run(cpp_src, tmp_path, flags=CXXFLAGS):
     return out, run.stdout
 
 
-def max_diff(result, tmp_path, flags=CXXFLAGS):
-    """Largest per-sample int16 difference between the C++ and Python WAVs."""
+def max_diff(result, tmp_path, flags=CXXFLAGS, samples=None):
+    """Largest per-sample int16 difference between the C++ and Python WAVs.
+    samples: the Python render of result, if already computed."""
     py_path = tmp_path / "py.wav"
-    ref.write_wav(str(py_path), ref.render_program(result))
+    ref.write_wav(str(py_path), ref.render_program(result) if samples is None else samples)
     py = read_wav(py_path)
     cpp = read_wav(compile_and_run(generate_cpp(result), tmp_path, flags)[0])
     assert py.shape == cpp.shape, f"shape mismatch: python {py.shape} vs C++ {cpp.shape}"
@@ -259,10 +260,11 @@ def test_example_list_covers_every_group():
 
 @requires_gxx
 @pytest.mark.parametrize("path", EXAMPLES, ids=EXAMPLE_IDS)
-def test_example_matches_python(tmp_path, path):
+def test_example_matches_python(tmp_path, path, reference_render):
     with open(path) as f:
-        r = analyze(parse(f.read()))
-    assert max_diff(r, tmp_path) <= TOL_LSB
+        src = f.read()
+    r = analyze(parse(src))
+    assert max_diff(r, tmp_path, samples=reference_render(src)) <= TOL_LSB
 
 
 if __name__ == "__main__":

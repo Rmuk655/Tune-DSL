@@ -70,6 +70,7 @@ class RawNote:
     offset: float    # seconds
     midi: int
     amp: float       # 0..1
+    lead_only: bool = False   # an upper-band candidate: kept only if it joins the melody
 
 
 @dataclass
@@ -79,6 +80,7 @@ class QNote:
     midi: int
     vel: float
     voice: str = "chords"
+    lead_only: bool = False
 
 
 @dataclass
@@ -554,9 +556,11 @@ def _bp_frame_times(n):
 
 
 def _bp_decode(frames, onsets, onset_thresh=0.5, frame_thresh=0.3, min_note_len=5,
-               energy_tol=11):
+               energy_tol=11, melodia=True):
     """basic_pitch.note_creation.output_to_notes_polyphonic (infer_onsets
-    and melodia_trick on), ported to numpy. Returns [(start_f, end_f, midi, amp)]."""
+    and melodia_trick on), ported to numpy. Returns [(start_f, end_f, midi, amp)].
+    melodia False leaves out the notes the melodia trick adds (notes with
+    no onset peak, grown from leftover frame activation)."""
     n = frames.shape[0]
     if n < 3:
         return []
@@ -599,7 +603,7 @@ def _bp_decode(frames, onsets, onset_thresh=0.5, frame_thresh=0.3, min_note_len=
         clear(start, i, f)
         events.append((start, i, f + _BP_MIDI_OFFSET, float(np.mean(frames[start:i, f]))))
 
-    while remaining.max() > frame_thresh:              # melodia trick
+    while melodia and remaining.max() > frame_thresh:  # melodia trick
         i_mid, f = np.unravel_index(np.argmax(remaining), remaining.shape)
         remaining[i_mid, f] = 0
         i, k = i_mid + 1, 0
@@ -620,13 +624,18 @@ def _bp_decode(frames, onsets, onset_thresh=0.5, frame_thresh=0.3, min_note_len=
     return events
 
 
-def detect_basic_pitch(y, sr) -> List[RawNote]:
+def detect_basic_pitch(y, sr, onset_notes_only: bool = False,
+                       frame_thresh: float = 0.3) -> List[RawNote]:
+    """onset_notes_only: only notes that start at an onset-posterior peak,
+    at their decoded start (no melodia-trick notes, no onset backtracking).
+    frame_thresh: frame posterior that keeps a note going."""
     y22 = resample(y, sr, ANALYSIS_SR)
     frames, onsets = _basic_pitch_posteriors(y22)
     times = _bp_frame_times(frames.shape[0] + 1)
     min_len = int(np.round(58 / 1000 * (ANALYSIS_SR / _BP_HOP)))
-    events = _bp_decode(frames, onsets, min_note_len=min_len)
-    if BACKTRACK_ONSETS:
+    events = _bp_decode(frames, onsets, frame_thresh=frame_thresh, min_note_len=min_len,
+                        melodia=not onset_notes_only)
+    if BACKTRACK_ONSETS and not onset_notes_only:
         events = _backtrack_onsets(events, frames, onsets)
     notes = [RawNote(float(times[a]), float(times[b]), int(m), amp)
              for a, b, m, amp in events]
@@ -1071,9 +1080,11 @@ def quantize(raw: List[RawNote], beat_times: np.ndarray, num: int, triplets: str
     on_pos, off_pos = on, off
 
     beat_of = np.floor(on_pos + 0.125).astype(int)
+    # upper-band candidates (lead_only) do not vote on the beat's subdivision
+    votes = np.array([not r.lead_only for r in raw], dtype=bool)
     sub = {}
-    for j in sorted(set(beat_of.tolist())):
-        us = on_pos[beat_of == j] - j
+    for j in sorted(set(beat_of[votes].tolist())):
+        us = on_pos[(beat_of == j) & votes] - j
         e4 = float(np.abs(us - np.round(us * 4) / 4).sum())
         e3 = float(np.abs(us - np.round(us * 3) / 3).sum())
         if triplets == "on":
@@ -1095,7 +1106,7 @@ def quantize(raw: List[RawNote], beat_times: np.ndarray, num: int, triplets: str
         end, _ = snap_pos(b)
         if end < start + Fraction(1, s):
             end = start + Fraction(1, s)
-        out.append([start, end, r.midi, r.amp])
+        out.append([start, end, r.midi, r.amp, r.lead_only])
     # merge same-pitch fragments: a snapped duplicate onset, or overlap
     out.sort(key=lambda n: (n[2], n[0]))
     merged = []
@@ -1105,11 +1116,12 @@ def quantize(raw: List[RawNote], beat_times: np.ndarray, num: int, triplets: str
             if n[0] == prev[0] or n[0] < prev[1]:
                 prev[1] = max(prev[1], n[1])
                 prev[3] = max(prev[3], n[3])
+                prev[4] = prev[4] and n[4]
                 continue
         merged.append(n)
     peak = max((n[3] for n in merged), default=1.0) or 1.0
-    notes = [QNote(n[0], n[1] - n[0], n[2], round(min(1.0, max(0.1, n[3] / peak)) * 20) / 20)
-             for n in merged]
+    notes = [QNote(n[0], n[1] - n[0], n[2], round(min(1.0, max(0.1, n[3] / peak)) * 20) / 20,
+                   lead_only=n[4]) for n in merged]
     notes.sort(key=lambda q: (q.start, q.midi))
     trip = {j for j, s in sub.items() if s == 3 and any(q.start >= j and q.start < j + 1 and
                                                        (q.start - j).denominator == 3 for q in notes)}
@@ -1126,6 +1138,7 @@ LEAD_JUMP_COST = 0.7      # per octave of melodic leap beyond LEAD_FREE_LEAP
 LEAD_FREE_LEAP = 2        # semitones
 LEAD_GHOST_COST = 0.2     # reward lost by a likely harmonic of a lower note at its onset
 LEAD_LOOKBACK = 160       # predecessors searched per candidate
+LEAD_RANK_SAL_SPAN = 0.6  # salience lead over a higher note that cancels its rank cost (0: off)
 LEAD_PARTIAL_VEL = 0.75   # a note above at a harmonic interval, under this share of the velocity, is a partial
 
 
@@ -1144,6 +1157,17 @@ def _cover(h: QNote, q: QNote) -> float:
     """1 when the higher note h hides q from the lead, 0 when h can be q's
     own partial (a harmonic interval above it, clearly weaker)."""
     return 0.0 if (h.midi - q.midi) in _HARMONICS[1:] and h.vel < LEAD_PARTIAL_VEL * q.vel else 1.0
+
+
+def _rank_weight(h: QNote, q: QNote, score) -> float:
+    """How much the higher note h counts against q in lead_path: 1, less
+    by the salience q has over h (LEAD_RANK_SAL_SPAN of it cancels h).
+    A partial or chord tone above the lead that the salience model hears
+    less than the lead does not push the lead off the path."""
+    if not score or LEAD_RANK_SAL_SPAN <= 0:
+        return 1.0
+    lead = score.get(id(q), 0.0) - score.get(id(h), 0.0)
+    return 1.0 - min(1.0, max(0.0, lead) / LEAD_RANK_SAL_SPAN)
 
 
 def lead_path(notes: List[QNote], by_start=None, score=None) -> List[QNote]:
@@ -1180,8 +1204,9 @@ def lead_path(notes: List[QNote], by_start=None, score=None) -> List[QNote]:
         for q in high[:LEAD_TOP_K]:
             # a note above does not count when it can be this note's own
             # upper partial
-            rank = sum(_cover(h, q) for h in high if h.midi > q.midi)
-            rank += sum(_cover(h, q) for h, _g in sounding if h.midi > q.midi)
+            rank = sum(_cover(h, q) * _rank_weight(h, q, score) for h in high if h.midi > q.midi)
+            rank += sum(_cover(h, q) * _rank_weight(h, q, score)
+                        for h, _g in sounding if h.midi > q.midi)
             r = 1.0 - LEAD_RANK_COST * rank - LEAD_GHOST_COST * ghost[id(q)] + 0.2 * q.vel
             if score:
                 r -= LEAD_SAL_WEIGHT * max(0.0, LEAD_SAL_MID - score.get(id(q), 0.0))
@@ -1261,6 +1286,8 @@ def split_voices(notes: List[QNote], bass: bool = True, melody: bool = True,
             q.voice = "chords"
     if DROP_SUB_OCTAVES:
         notes[:] = _drop_sub_octaves(notes)
+    # upper-band candidates (upper_band_candidates) the lead did not take
+    notes[:] = [q for q in notes if not q.lead_only or q.voice == "melody"]
     return notes
 
 
@@ -1295,6 +1322,10 @@ LEAD_SAL_WEIGHT = 3.0      # lead_path reward lost per unit of salience under LE
 LEAD_SAL_MID = 0.3         # the original melody2 voicing threshold
 SAL_WIN_SEC = (0.03, 0.3)  # note salience: mean over this window after the onset
 SAL_OCTAVE_CREDIT = 0.5    # share of the salience an octave away a note is credited with
+SAL_LEVEL = True           # scale faint salience up to the song's own level (_level_scores)
+SAL_LEVEL_PCT = 90         # level: this percentile of the melody-range candidates' scores
+SAL_LEVEL_REF = 0.6        # ... scaled to this
+SAL_MAX_GAIN = 6.0
 SAL_BIN_TOL = 2            # bins (1/5 semitone) either side of the note's pitch
 SALIENCE_DUP_SEC = 0.07    # a detector note at a lead note's pitch starting this close is that note
 SALIENCE_DUP_OVERLAP = 0.5  # ... or lying this much inside it
@@ -1353,13 +1384,106 @@ def salience_scores(ms, sal, notes: List[QNote], beat_times) -> dict:
         # the model can put the melody an octave off; that still counts a little
         octave = max(at(k - ms.BINS_PER_OCTAVE), at(k + ms.BINS_PER_OCTAVE))
         out[id(q)] = max(at(k), SAL_OCTAVE_CREDIT * octave)
+    return _level_scores(out, [q for q in notes if q.midi >= MELODY_MIN_MIDI])
+
+
+def _level_scores(out: dict, cands: List[QNote]) -> dict:
+    """Scale the scores up when the model hears the whole song faintly:
+    gain SAL_LEVEL_REF / (SAL_LEVEL_PCT percentile of the candidates'
+    scores), at most SAL_MAX_GAIN, never below 1. On a full band the
+    model can put the lead at 0.05-0.15 and its accompaniment at 0.01-0.03:
+    every note then falls under LEAD_SAL_MID and loses about the same, and
+    the ranking the model does hear is lost."""
+    vals = [out[id(q)] for q in cands if id(q) in out]
+    if not SAL_LEVEL or not vals:
+        return out
+    level = float(np.percentile(vals, SAL_LEVEL_PCT))
+    if level <= 0.0:
+        return out
+    gain = min(SAL_MAX_GAIN, max(1.0, SAL_LEVEL_REF / level))
+    return {k: min(1.0, v * gain) for k, v in out.items()}
+
+
+def guided_split(ms, sal, raw: List[RawNote], beat_times, bpb, triplets, bass=True,
+                 upper=None):
+    """Quantized detector notes with the lead path steered by salience.
+    upper: (audio, sr, method) for the upper-band pass (upper_split)."""
+    def score(notes):
+        return salience_scores(ms, sal, notes, beat_times)
+    return upper_split(raw, beat_times, bpb, triplets, bass=bass, score=score, upper=upper)
+
+
+# ---------------------------------------------------------------------------
+# 4c. upper-band pass: lead notes the full-band detector misses
+
+UPPER_BAND = True          # second detector pass on the audio above the lead's register
+UPPER_BAND_BELOW = 2       # high-pass corner: this many semitones under the first-pass lead's low end
+UPPER_BAND_PCT = 10        # ... taken as this percentile of its pitches
+UPPER_BAND_MIN_MIDI = 64   # no pass when that corner would fall under E4: the lows are the lead's own
+UPPER_BAND_ORDER = 8       # Butterworth-shaped magnitude slope (zero phase, FFT)
+UPPER_BAND_FRAME = 0.3     # basic-pitch frame threshold in the upper-band decode
+UPPER_BAND_DUP_SEC = 0.07  # a candidate at a first-pass note's pitch starting this close is that note
+
+
+def highpass(y: np.ndarray, sr: int, fc: float, order: int = UPPER_BAND_ORDER) -> np.ndarray:
+    """Zero-phase high-pass with a Butterworth magnitude response, applied
+    in one FFT (no scipy)."""
+    y = np.asarray(y, dtype=np.float64)
+    spec = np.fft.rfft(y)
+    f = np.fft.rfftfreq(len(y), 1.0 / sr)
+    with np.errstate(divide="ignore"):
+        g = 1.0 / np.sqrt(1.0 + (fc / np.maximum(f, 1e-9)) ** (2 * order))
+    return np.fft.irfft(spec * g, n=len(y)).astype(np.float32)
+
+
+def upper_band_candidates(y, sr, method, raw: List[RawNote], low_midi: int) -> List[RawNote]:
+    """Notes from MELODY_MIN_MIDI.. found only once the audio under the
+    lead's register is filtered out. Loud bass, pads and chords pull the
+    pitch model's high-register posteriors down (a GM saw lead over a full
+    band reads at onset ~0.45 / frame ~0.2, under the 0.5 / 0.3 decode
+    thresholds, though alone it reads at 0.8 / 0.7). The returned notes are
+    lead_only: split_voices keeps one only if the lead path takes it."""
+    fc = 440.0 * 2.0 ** ((low_midi - UPPER_BAND_BELOW - 69) / 12.0)
+    yh = highpass(y, sr, fc)
+    if method == "basic-pitch":
+        # onset-peak notes only: the melodia trick and onset backtracking
+        # grow notes out of a held note's partials in the filtered audio
+        up = detect_basic_pitch(yh, sr, onset_notes_only=True, frame_thresh=UPPER_BAND_FRAME)
+    else:
+        _m, up = detect_notes(yh, sr, method)
+    out = []
+    for r in up:
+        if r.midi < low_midi - 2:
+            continue
+        # the first pass has this note, or holds this pitch through it
+        if any(n.midi == r.midi and n.onset - UPPER_BAND_DUP_SEC <= r.onset < n.offset for n in raw):
+            continue
+        out.append(RawNote(r.onset, r.offset, r.midi, r.amp, lead_only=True))
     return out
 
 
-def guided_split(ms, sal, raw: List[RawNote], beat_times, bpb, triplets, bass=True):
-    """Quantized detector notes with the lead path steered by salience."""
+def upper_split(raw: List[RawNote], beat_times, bpb, triplets, bass=True, score=None,
+                upper=None):
+    """Quantize and split raw; with upper = (audio, sr, method) and
+    UPPER_BAND on, run the upper-band pass under the first-pass lead and
+    split again with its notes as extra lead candidates."""
     notes, trip = quantize(raw, beat_times, bpb, triplets)
-    split_voices(notes, bass=bass, score=salience_scores(ms, sal, notes, beat_times))
+    split_voices(notes, bass=bass, score=score(notes) if score else None)
+    if not (UPPER_BAND and upper is not None):
+        return notes, trip
+    mel = sorted(q.midi for q in notes if q.voice == "melody")
+    if len(mel) < 4:
+        return notes, trip
+    low = int(np.percentile(mel, UPPER_BAND_PCT))
+    if low - UPPER_BAND_BELOW < UPPER_BAND_MIN_MIDI:
+        return notes, trip
+    y, sr, method = upper
+    extra = upper_band_candidates(y, sr, method, raw, low)
+    if not extra:
+        return notes, trip
+    notes, trip = quantize(sorted(raw + extra, key=lambda r: (r.onset, r.midi)),
+                           beat_times, bpb, triplets)
+    split_voices(notes, bass=bass, score=score(notes) if score else None)
     return notes, trip
 
 
@@ -1560,17 +1684,18 @@ def transcribe_samples(y: np.ndarray, sr: int, method: str = "auto", tempo_bpm: 
                                                          tempo_bpm, time_sig, triplets)
     ms = _salience_module(melody_model) if split else None
     lead = salience_lead(ms, y, sr, raw) if ms and SALIENCE_MODE == "notes" else None
+    upper = (y, sr, method)
     if ms and SALIENCE_MODE == "guide":
-        notes, trip = guided_split(ms, ms.salience(y, sr), raw, beat_times, beats_per_bar, triplets)
+        notes, trip = guided_split(ms, ms.salience(y, sr), raw, beat_times, beats_per_bar, triplets,
+                                   upper=upper)
     elif lead is not None:
         notes, trip = split_with_lead(raw, lead, beat_times, beats_per_bar, triplets)
+    elif split:
+        notes, trip = upper_split(raw, beat_times, beats_per_bar, triplets, upper=upper)
     else:
         notes, trip = quantize(raw, beat_times, beats_per_bar, triplets)
-        if split:
-            split_voices(notes)
-        else:
-            for q in notes:
-                q.voice = "chords"
+        for q in notes:
+            q.voice = "chords"
     return Transcription(method, round(bpm, 1), tuple(time_sig), [(b, round(t, 1)) for b, t in changes],
                          beat_times, raw, notes, trip, source_name, split,
                          melody_source="salience" if ms else "path")
@@ -1772,16 +1897,22 @@ def transcribe_stems(stems: dict, method: str = "auto", tempo_bpm: float = None,
     lead = None
     if ms and SALIENCE_MODE == "notes":
         lead = salience_lead(ms, _salience_audio(ys), sr, raw_other)
+    # the upper-band pass reads "other" alone: the bass stem's lows are
+    # what masks the lead in the summed stems
+    upper = (ys["other"], sr, method_used) if sig.get("other") else None
     if raw_other or lead:
         if ms and SALIENCE_MODE == "guide":
             qn, t1 = guided_split(ms, ms.salience(_salience_audio(ys), sr), raw_other, beat_times,
-                                  bpb, triplets, bass=not bass_from_stem)
+                                  bpb, triplets, bass=not bass_from_stem, upper=upper)
         elif lead is not None:
             qn, t1 = split_with_lead(raw_other, lead, beat_times, bpb, triplets,
                                      bass=not bass_from_stem)
+        elif not lead_from_vocals:
+            qn, t1 = upper_split(raw_other, beat_times, bpb, triplets, bass=not bass_from_stem,
+                                 upper=upper)
         else:
             qn, t1 = quantize(raw_other, beat_times, bpb, triplets)
-            split_voices(qn, bass=not bass_from_stem, melody=not lead_from_vocals)
+            split_voices(qn, bass=not bass_from_stem, melody=False)
         notes += qn
         trip |= t1
     for part, voice in ((raw_bass, "bass"), (raw_voc, "melody")):

@@ -1,8 +1,8 @@
 """Lead melody from the Deep Salience melody2 model (src/melody_salience.py):
 the HCQT input, the convolution code, the weight layout, the f0 and note
 decoding, and the fallback to the note-path melody when the weights are
-missing. Tests that need the weights file skip without it; none use the
-network."""
+missing. Tests that need the weights file skip without it; they run the
+network only on short tones."""
 import os
 import sys
 from fractions import Fraction as F
@@ -161,6 +161,125 @@ def test_torch_and_numpy_forward_agree():
     a = ms.predict(h, backend="numpy")
     b = ms.predict(h, backend="torch")
     np.testing.assert_allclose(a, b, atol=1e-4)
+
+
+def _forward_ref(h, layers):
+    """Whole-input forward in float64: BN as its own step, every conv the
+    plain "same" correlation of _conv_ref (zero padding)."""
+    x = h.transpose(1, 2, 0).astype(np.float64)
+    for layer in layers:
+        if layer[0] == "bn":
+            x = x * layer[1] + layer[2]
+            continue
+        x = _conv_ref(x, layer[1].astype(np.float64), layer[2].astype(np.float64))
+        x = np.maximum(x, 0) if layer[3] == "relu" else 1.0 / (1.0 + np.exp(-x))
+    return x[:, :, 0]
+
+
+@pytest.mark.parametrize("blas", ["scipy", "numpy"])
+def test_folded_forward_matches_plain_forward(blas, monkeypatch):
+    # BN folded into the next conv (padding with -shift/scale), the tall
+    # kernel by FFT, GEMM paths (with and without scipy's sgemm),
+    # chunking and threads against the plain net
+    if blas == "numpy":
+        monkeypatch.setattr(ms, "_sgemm", lambda: None)
+    rng = np.random.default_rng(3)
+    layers = _random_layers(rng)
+    # 12 channels into the second conv: 5 * 5 * 12 taps take the
+    # per-tap GEMM path, not the single im2col GEMM
+    layers[1] = ("conv", rng.normal(0, 0.3, (5, 5, 6, 12)).astype(np.float32),
+                 rng.normal(0, 0.1, 12).astype(np.float32), "relu")
+    layers[2] = ("bn", rng.uniform(0.5, 1.5, 12).astype(np.float32),
+                 rng.normal(0, 0.1, 12).astype(np.float32))
+    layers[3] = ("conv", rng.normal(0, 0.1, (5, 5, 12, 4)).astype(np.float32)) + layers[3][2:]
+    h = rng.uniform(0, 1, (6, 24, 40)).astype(np.float32)
+    ref = _forward_ref(h, layers)
+    for chunk, workers in ((1000, 1), (9, 1), (9, 3)):
+        got = ms._predict_np(h, layers, chunk=chunk, workers=workers)
+        np.testing.assert_allclose(got, ref, rtol=1e-5, atol=1e-5)
+
+
+def test_zero_bn_scale_is_not_folded():
+    rng = np.random.default_rng(4)
+    layers = _random_layers(rng)
+    bn = layers[2]
+    scale = bn[1].copy()
+    scale[0] = 0.0
+    layers[2] = ("bn", scale, bn[2])
+    h = rng.uniform(0, 1, (6, 24, 30)).astype(np.float32)
+    np.testing.assert_allclose(ms._predict_np(h, layers, chunk=11), _forward_ref(h, layers),
+                               rtol=1e-5, atol=1e-5)
+
+
+@needs_weights
+def test_forward_matches_plain_forward_on_the_real_weights():
+    # the full 128/64-channel net (the GEMM and FFT paths at their real
+    # sizes) against the float64 reference, 1e-4 on the salience
+    y = _tone(392.0, sec=0.35) + _tone(130.8, sec=0.35, partials=(1.0, 0.3))
+    h = ms.hcqt(y, SR)
+    layers = ms.load_weights()
+    ref = _forward_ref(h, layers)
+    got = ms._predict_np(h, layers, chunk=12, workers=2)
+    assert np.abs(got - ref).max() < 1e-4
+
+
+def _hcqt_ref(y):
+    """The HCQT computed bin by bin: each band's inverse FFT at full
+    length, read at every HOP-th point (no folding)."""
+    y = np.asarray(y, dtype=np.float64)
+    n_frames = 1 + len(y) // ms.HOP
+    q = 1.0 / (2.0 ** (1.0 / ms.BINS_PER_OCTAVE) - 1.0)
+    p = ms._next_fast(int(np.ceil((len(y) + q * SR / (ms.FMIN * 0.5) + 2 * ms.HOP) / ms.HOP)))
+    n = p * ms.HOP
+    spec = np.fft.rfft(y, n)
+    out = np.zeros((len(ms.HARMONICS), ms.N_BINS, n_frames))
+    for hi, harm in enumerate(ms.HARMONICS):
+        for k, f in enumerate(ms.cqt_frequencies(ms.FMIN * harm)):
+            length = q * SR / f
+            kc = f * n / SR
+            lo = max(1, int(np.floor(kc - 4.0 * n / length)))
+            hi_b = min(len(spec) - 1, int(np.ceil(kc + 4.0 * n / length)))
+            if hi_b <= lo:
+                continue
+            j = np.arange(lo, hi_b + 1)
+            band = spec[lo:hi_b + 1] * 2.0 * length * ms._hann_ft((j - kc) * length / n) / np.sqrt(length)
+            r = 1
+            while p * r < len(j) + 1:
+                r *= 2
+            buf = np.zeros(p * r, dtype=np.complex128)
+            buf[(j - int(round(kc))) % (p * r)] = band
+            out[hi, k] = np.abs(np.fft.ifft(buf) * (p * r / n))[: n_frames * r: r][:n_frames]
+    db = 10.0 * np.log10(np.maximum(1e-10, out ** 2)) - 10.0 * np.log10(max(1e-10, out.max() ** 2))
+    db = np.maximum(db, db.max() - 80.0)
+    return (db / 80.0 + 1.0).astype(np.float32)
+
+
+def test_hcqt_folded_bands_match_the_full_inverse_ffts():
+    y = _tone(523.3, sec=0.3) + _tone(98.0, sec=0.3, partials=(1.0,))
+    np.testing.assert_allclose(ms.hcqt(y, SR), _hcqt_ref(y), atol=1e-5)
+
+
+def test_salience_memo_runs_the_net_once(monkeypatch):
+    calls = []
+    fake = np.linspace(0, 1, 360 * 5, dtype=np.float32).reshape(360, 5)
+
+    def predict(h):
+        calls.append(1)
+        return fake.copy()
+    monkeypatch.setattr(ms, "predict", predict)
+    monkeypatch.setattr(ms, "hcqt", lambda y, sr: None)
+    monkeypatch.setattr(ms, "_MEMO", {})
+    monkeypatch.setenv("TUNE_SALIENCE_MEMO_MB", "64")
+    y = np.random.default_rng(5).standard_normal(1000).astype(np.float32)
+    a = ms.salience(y, SR)
+    a[:] = -1                                     # callers own their copy
+    b = ms.salience(y, SR)
+    assert len(calls) == 1 and np.array_equal(b, fake)
+    ms.salience(y[:-1], SR)                       # other audio: a new run
+    assert len(calls) == 2
+    monkeypatch.setenv("TUNE_SALIENCE_MEMO_MB", "0")
+    ms.salience(y, SR)
+    assert len(calls) == 3
 
 
 def test_missing_weights_raise(tmp_path, monkeypatch):

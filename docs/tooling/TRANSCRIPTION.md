@@ -86,8 +86,34 @@ python3 transcribe_audio.py my_song.mp3 --stems -o draft.tune   # Demucs stems f
    errors). A candidate under 0.3 (the model's voicing threshold) loses
    3 times the shortfall. Salience only takes reward away: the model also
    hears held chord tones as melody, and a bonus put a synth pad's E4
-   on the g4 melody. The detected notes are not changed, so overall F1
-   is the same; only which notes are melody changes.
+   on the g4 melody. The detected notes are not changed; only which notes
+   are melody changes.
+   Two rules make the salience usable on a song where the model hears the
+   lead only faintly (every candidate under 0.3, so the penalty is the
+   same for all). First, when the 90th percentile of the melody-range
+   candidates' scores is under 0.6, all scores are scaled up so it reads
+   0.6 (gain at most 6, capped at 1). Second, a higher note's 0.8 rank
+   cost shrinks by the candidate's salience lead over it and is gone at a
+   lead of 0.6: an upper partial of a chord tone that the model does not
+   hear no longer outranks a lead note it does hear.
+   **Upper-band pass.** A bright lead over a full band is under-read by
+   basic-pitch: on g4 (sf2) the saw lead alone gives onset posteriors near
+   0.8 and frame posteriors near 0.7, and 33 of its 34 notes; in the mix
+   the loud bass, pad and guitar pull them to about 0.45 and 0.2, and only
+   18 notes pass the thresholds. So after the first split, the audio is
+   high-passed (zero-phase FFT filter, 8th-order Butterworth magnitude) 2
+   semitones under the 10th percentile of the first-pass melody's pitches,
+   and basic-pitch runs again on it with onset-only decoding (no notes from
+   frame activation alone, no onset backtracking: both put early or stray
+   onsets on the filtered audio). New notes at or above that corner, not
+   already found by the first pass, are added as lead-only candidates; the
+   voices are re-quantized (lead-only notes do not vote for triplet beats)
+   and re-split, and the lead-only notes the melody path does not take are
+   dropped, so the extra pass adds melody notes only. The pass is skipped
+   when the corner would fall under E4 (a low lead's register holds the
+   accompaniment too) or the first pass found under 4 melody notes. With
+   `--stems` it reads the Demucs "other" stem, not the bass+other sum the
+   first pass uses, since the bass masks the lead again in the sum.
    Simultaneous notes in a voice become `chord [...]`.
 6. **Emit**. New syntax (`time`, `tempo ... at bar`, `program`, `tuplet`,
    `play ... at bar` in 4-bar blocks, repeated blocks reused) when this
@@ -256,7 +282,7 @@ Gates missed, and why:
 | g2 sf2 basic-pitch, 0.80 | 0.719 | The SoundFont clarinet (program 72) has strong odd harmonics that read as notes a twelfth up. The lead path (step 5) keeps them out of the melody (melody track 0.55 to 0.99, bass track 0.94), but they stay in the output as chord notes, so precision is still low. |
 | g2 sf2 cqt, 0.65 | 0.393 | Same clarinet harmonics, which the numpy CQT cannot separate from the melody (melody track 0.0, precision 0.27). |
 | g4 sf2 cqt, 0.40 | 0.227 | Full mix with a soft-attack pad and strummed guitar: the numpy CQT misses most onsets (recall 0.17). |
-| g4 split melody, sf2 basic-pitch, 0.60 | 0.437 | Most lead notes are not found at all: their basic-pitch onset and frame values sit just under the decoder thresholds, and the guitar's upper partials fill the lead's register. The lead path raised it from 0.390 and the melody salience model to 0.437 (0.417 without it); a second, low-threshold decode found the lead notes but added more false notes than it gained, so it was dropped. The salience model does not hear this lead either (mean salience 0.06 at the lead's pitches; the lead is the strongest pitch at only 15% of its notes), so taking the lead notes from the model's own f0 track scored 0.0. Stems do not help (0.290, below). |
+| g4 split melody, sf2 basic-pitch, 0.60 | 0.597 | The loud bass, pad and guitar pull the saw lead's basic-pitch onset and frame values under the decoder thresholds (18 of 34 lead notes found in the mix, 33 with the lead alone), and the guitar's upper partials fill the lead's register. The lead path raised it from 0.390, the melody salience model to 0.437, and the upper-band pass with the salience level and rank rules (step 5) to 0.597. Of the 14 lead notes still missed, 7 are not found even on the high-passed audio and 4 are found but lose the path to a guitar partial; a second, low-threshold decode of the full mix found more lead notes but added more false notes than it gained, and a lower frame threshold in the upper-band decode (0.2, 0.25) did the same. Stems: 0.411 (from 0.290). |
 | g6 at 60 bpm, tempo | 120 | Every beat of the riff is subdivided evenly, so the tracker is just as steady at 120 as at 60, and the tempo prior prefers 120. |
 
 Onset backtracking (2026-12-11): basic-pitch onsets of melody-range
@@ -275,8 +301,8 @@ Other checks:
 
 | Check | Result |
 |---|---|
-| g4 split, synth basic-pitch | melody 0.857 (gate 0.70\*) pass, bass 0.730 (gate 0.70) pass |
-| g4 split, sf2 basic-pitch | melody 0.437 (gate 0.60) MISS, bass 0.810 (gate 0.75\*) pass |
+| g4 split, synth basic-pitch | melody 0.986 (gate 0.70\*) pass, bass 0.730 (gate 0.70) pass |
+| g4 split, sf2 basic-pitch | melody 0.597 (gate 0.60) MISS, bass 0.810 (gate 0.75\*) pass |
 | g5 triplet beats emitted as `tuplet` (gate 80%) | synth 100% (all methods) pass; sf2 92% (basic-pitch), 83% (cqt) pass, 75% (mono) |
 | g6 tempo set (60, 85, 106, 128, 150, 174) | 5/6 within 2%, 60 read as 120 (1 octave error), every renderer and method |
 | g7 `tempo 80 at bar 9` | found by every renderer and method |
@@ -293,14 +319,14 @@ class: kick, snare, hihat, openhat, crash).
 python3 eval_transcription.py --renderer synth,sf2 --methods basic-pitch --stems
 ```
 
-Mean over the 12 song/tempo rows, basic-pitch, measured 2026-12-11:
+Mean over the 12 song/tempo rows, basic-pitch, measured 2026-12-12:
 
 | Renderer | Run | F1 | Melody | Bass | Chords |
 |---|---|---|---|---|---|
-| synth | mix | 0.921 | 0.946 | 0.924 | 0.610 |
-| synth | stems | 0.933 | 0.935 | 0.962 | 0.576 |
-| sf2 | mix | 0.825 | 0.907 | 0.950 | 0.637 |
-| sf2 | stems | 0.835 | 0.875 | 0.948 | 0.558 |
+| synth | mix | 0.927 | 0.969 | 0.924 | 0.621 |
+| synth | stems | 0.937 | 0.946 | 0.962 | 0.568 |
+| sf2 | mix | 0.829 | 0.926 | 0.950 | 0.637 |
+| sf2 | stems | 0.835 | 0.896 | 0.948 | 0.558 |
 
 Per song, F1 (mix / stems), sf2:
 
@@ -308,8 +334,8 @@ Per song, F1 (mix / stems), sf2:
 |---|---|---|---|
 | g1 | 0.806 | 0.800 | one stem (other) |
 | g2 | 0.719 | 0.699 | bass stem used; melody 1.00 / 1.00 |
-| g3 | 0.765 | 0.751 | melody 0.92 / 0.98 |
-| g4 | 0.670 | 0.642 | all four stems used; melody 0.44 / 0.29, bass 0.81 / 0.91, drums 0.60 |
+| g3 | 0.786 | 0.751 | melody 0.98 / 0.98 |
+| g4 | 0.687 | 0.645 | all four stems used; melody 0.60 / 0.41, bass 0.81 / 0.91, drums 0.60 |
 | g5 | 0.913 | 0.892 | tempo 72.0 in both |
 | g6 @ 60-174 | 0.84-0.88 | 0.84-0.93 | g6 @ 106: 0.870 / 0.925 |
 | g7 | 0.812 | 0.805 | tempo change found in both |
@@ -346,10 +372,36 @@ mix means to melody 0.682 and F1 0.771 (synth: 0.816 and 0.894), and a salience 
 moved held synth chord tones into the g4 melody (synth melody 0.857 to
 0.72).
 
+#### Upper-band pass, before and after
+
+The upper-band pass, the salience level scaling and the salience-weighted
+rank cost (step 5), basic-pitch, measured 2026-12-12
+(`build/eval_lead_before.json` and `build/eval_lead_m64.json`). Every row
+not listed is unchanged.
+
+| Row | F1 | Melody | Chords |
+|---|---|---|---|
+| g3 synth mix | 0.710 / 0.754 | 0.719 / 0.870 | 0.514 / 0.535 |
+| g3 synth stems | 0.699 / 0.737 | 0.807 / 0.937 | 0.474 / 0.459 |
+| g3 sf2 mix | 0.765 / 0.786 | 0.921 / 0.984 | same |
+| g4 synth mix | 0.739 / 0.767 | 0.857 / 0.986 | same |
+| g4 sf2 mix | 0.670 / 0.687 | 0.437 / 0.597 | same |
+| g4 sf2 stems | 0.642 / 0.645 | 0.290 / 0.411 | same |
+| g6 @ 60 sf2 mix | same | 0.989 / 1.000 | same |
+| g6 @ 60, 85, 106, 174 sf2 stems | same | 0.928 / 0.948, 0.938 / 1.000, 0.979 / 1.000, 0.860 / 0.882 | same |
+
+The one loss, g3 synth stems chords (0.474 to 0.459), is a chord-tone
+note that the path now calls melody; that row's F1 rises 0.038. Each part
+was measured alone on the mix rows: without the upper-band pass the
+salience rules leave g4 sf2 at 0.417, so the extra notes are what lifts
+it; the level scaling alone took g4 sf2 from 0.541 to 0.571 and the rank
+rule to 0.597. On the stems the first-pass melody reaches down to G4
+(chord tones of "other" taken as melody), so the pass floor is E4.
+
 Stems help most where a bass line sits under other parts (g3 synth bass
-0.91 to 0.97, g6 sf2 up to +0.06 F1) and give g4 a drum part. They do not
-help the g4 lead melody: the vocals stem holds part of the SoundFont lead
-and part of the pad, so the lead is weaker in "other" (with
+0.91 to 0.97, g6 sf2 up to +0.06 F1) and give g4 a drum part. They help
+the g4 lead melody less than the mix: the vocals stem holds part of the
+SoundFont lead and part of the pad, so the lead is weaker in "other" (with
 `--vocals-as-melody` the g4 melody F1 is 0.0, the vocals stem is not the
 lead). Chords lose 0.03 (synth) to 0.09 (sf2), because separation smears soft chord
 tones.

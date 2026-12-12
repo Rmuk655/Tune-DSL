@@ -64,7 +64,7 @@ source.tune -> lexer -> parser -> AST -> semantic analysis
 - **MIDI export** for taking a program's notes into a DAW.
 - A **Flask web GUI** that runs the exact same compiler pipeline as the
   command line.
-- A `pytest` suite of 630 test functions (1027 cases), including sample-level
+- A `pytest` suite of 645 test functions (1043 cases), including sample-level
   numeric diffs between backends.
 
 This is a personal/hackathon project (not a graded team project). See
@@ -131,7 +131,7 @@ setup (including the optional C++/MLIR toolchains).
 | [docs/architecture/INTERFACES.md](docs/architecture/INTERFACES.md) | The data shapes that cross module boundaries (`Token`, AST nodes, `SemanticResult`, `NoteEvent`) |
 | [docs/development/BUILD.md](docs/development/BUILD.md) | Install, build, run, per-backend requirements |
 | [docs/development/DEPENDENCIES.md](docs/development/DEPENDENCIES.md) | Every dependency and why it's needed |
-| [docs/testing/TEST_MATRIX.md](docs/testing/TEST_MATRIX.md) | What the 630-function test suite actually covers, file by file |
+| [docs/testing/TEST_MATRIX.md](docs/testing/TEST_MATRIX.md) | What the 645-function test suite actually covers, file by file |
 | [docs/testing/KNOWN_BUGS.md](docs/testing/KNOWN_BUGS.md) | Known, by-design limitations (there are no open defects at time of writing) |
 
 ## Project layout
@@ -157,5 +157,5 @@ TuneDSL/
 │   ├── features/   # one demo per v2 feature
 │   └── eval/       # transcription test scores
 ├── mlir_test/      # standalone MLIR prototypes, verified before embedding
-└── tests/          # pytest suite (630 test functions, one file per module)
+└── tests/          # pytest suite (645 test functions, one file per module)
 ```

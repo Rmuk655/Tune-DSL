@@ -1,11 +1,11 @@
 # Test Matrix
 
-630 test functions across 36 files (1027 collected test cases once
-parametrized tests are expanded). Run of 2026-12-11 in WSL with
+645 test functions across 37 files (1043 collected test cases once
+parametrized tests are expanded). Run of 2026-12-12 in WSL with
 `venv/bin/python -m pytest -q`:
 
 ```text
-1026 passed, 1 skipped
+1042 passed, 1 skipped
 ```
 
 (one skip: the torch-vs-numpy Deep Salience check, because the WSL venv

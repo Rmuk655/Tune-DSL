@@ -38,12 +38,13 @@ def read_wav(path):
         return w.getnchannels(), np.frombuffer(w.readframes(w.getnframes()), dtype=np.int16)
 
 
-def mlir_vs_python(tmp_path, src):
-    """Renders src through both backends; returns (channels, max |diff|)."""
+def mlir_vs_python(tmp_path, src, samples=None):
+    """Renders src through both backends; returns (channels, max |diff|).
+    samples: the Python render of src, if already computed."""
     result = analyze(parse(src))
     py_path = str(tmp_path / "py.wav")
     mlir_path = str(tmp_path / "mlir.wav")
-    ref.write_wav(py_path, ref.render_program(result))
+    ref.write_wav(py_path, ref.render_program(result) if samples is None else samples)
     compile_and_run_mlir(result, mlir_path)
     ch_a, a = read_wav(py_path)
     ch_b, b = read_wav(mlir_path)
@@ -189,10 +190,10 @@ EXAMPLES = sorted(glob.glob(os.path.join(REPO, "examples", "features", "*.tune")
 
 @requires_mlir
 @pytest.mark.parametrize("path", EXAMPLES, ids=[os.path.relpath(p, REPO) for p in EXAMPLES])
-def test_example_program(tmp_path, path):
+def test_example_program(tmp_path, path, reference_render):
     with open(path) as f:
         src = f.read()
-    assert mlir_vs_python(tmp_path, src)[1] <= TOL
+    assert mlir_vs_python(tmp_path, src, reference_render(src))[1] <= TOL
 
 
 if __name__ == "__main__":

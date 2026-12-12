@@ -64,10 +64,11 @@ def test_examples_found():
 
 
 @pytest.mark.parametrize("path", EXAMPLES, ids=IDS)
-def test_example_compiles_python(path):
+def test_example_compiles_python(path, reference_render):
     res = compile_file(path)
     assert res.tracks
-    buf = reference.render_program(res)
+    with open(path) as f:
+        buf = reference_render(f.read())
     assert np.all(np.isfinite(buf))
     assert 0.1 < np.abs(buf).max() <= 0.95 + 1e-9
 
@@ -156,9 +157,17 @@ def test_kangal_full_structure():
     assert all(t.transpose == 12 for t in leads)
 
 
-def test_kangal_full_synth_render(tmp_path):
-    out = tmp_path / "ki.wav"
-    r = run(FULL, "-o", str(out))
+@pytest.fixture(scope="module")
+def kangal_full_cli(tmp_path_factory):
+    # one CLI render shared by the synth and MIDI tests: --export-midi runs
+    # after the WAV is written and does not change it
+    d = tmp_path_factory.mktemp("kangal_full")
+    out, mid = d / "ki.wav", d / "ki.mid"
+    return run(FULL, "-o", str(out), "--export-midi", str(mid)), out, mid
+
+
+def test_kangal_full_synth_render(kangal_full_cli):
+    r, out, _ = kangal_full_cli
     assert r.returncode == 0, r.stderr
     a, sr = read_wav(out)
     assert a.shape[1] == 2
@@ -179,9 +188,8 @@ def test_kangal_full_synth_render(tmp_path):
     assert -10.1 <= lufs <= -8.9
 
 
-def test_kangal_full_midi(tmp_path):
-    mid = tmp_path / "ki.mid"
-    r = run(FULL, "-o", str(tmp_path / "ki.wav"), "--export-midi", str(mid))
+def test_kangal_full_midi(kangal_full_cli):
+    r, _, mid = kangal_full_cli
     assert r.returncode == 0, r.stderr
     m = mido.MidiFile(str(mid))
     names, programs = set(), {}

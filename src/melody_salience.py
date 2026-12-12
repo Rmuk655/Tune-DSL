@@ -36,6 +36,7 @@ or  python src/melody_salience.py --download
 import hashlib
 import os
 import sys
+import threading
 from typing import List, Optional, Tuple
 
 import numpy as np
@@ -170,7 +171,8 @@ def _next_fast(n: int) -> int:
 def _fft():
     try:
         import scipy.fft as f
-        return f.rfft, f.ifft
+        return (lambda a, n=None: f.rfft(a, n, workers=-1),
+                lambda a, axis=-1: f.ifft(a, axis=axis, workers=-1))
     except ImportError:
         return np.fft.rfft, np.fft.ifft
 
@@ -192,8 +194,16 @@ def hcqt(y: np.ndarray, sr: int = SR) -> np.ndarray:
     model was trained on (Hann windows of length Q * sr / f, Q =
     1 / (2^(1/60) - 1), each filter's window divided by its mean and the
     response by sqrt(length), frame t centred on sample t * hop),
-    computed in the frequency domain: one FFT of the signal, then one
-    short inverse FFT per bin over the filter's band."""
+    computed in the frequency domain: one FFT of the signal, then per
+    bin its band (shifted to baseband) folded onto the frame grid, and
+    batched inverse FFTs over the bins.
+
+    The frames are every HOP-th sample, so with n = p * HOP signal FFT
+    points frame t of a bin is (1 / n) * sum_k B[k] exp(2 pi i k t / p)
+    over its shifted band B: only k modulo p matters. Folding the band to
+    p points (adding the entries that meet) and one length-p inverse FFT
+    give the frames exactly; an inverse FFT over the whole band read at
+    every HOP-th point is the same sum."""
     if sr != SR:
         from audio_io import resample
         y = resample(np.asarray(y, dtype=np.float32), sr, SR)
@@ -207,27 +217,31 @@ def hcqt(y: np.ndarray, sr: int = SR) -> np.ndarray:
     spec = rfft(y, n)
     nyq_bin = len(spec) - 1
     out = np.zeros((len(HARMONICS), N_BINS, n_frames), dtype=np.float64)
+    block = 60                                             # bins per batched inverse FFT
+    buf = np.empty((block, p), dtype=np.complex128)
     for hi, h in enumerate(HARMONICS):
         freqs = cqt_frequencies(FMIN * h)
-        for k, f in enumerate(freqs):
-            length = q * SR / f
-            half = 4.0 * n / length                        # band: 4 window-lengths each side
-            kc = f * n / SR
-            lo, hi_b = max(1, int(np.floor(kc - half))), min(nyq_bin, int(np.ceil(kc + half)))
-            if hi_b <= lo:
-                continue
-            j = np.arange(lo, hi_b + 1)
-            # filter response: window / mean(window) -> 2 * L * hann_ft
-            resp = 2.0 * length * _hann_ft((j - kc) * length / n)
-            band = spec[lo:hi_b + 1] * resp / np.sqrt(length)
-            r = 1
-            while p * r < len(j) + 1:
-                r *= 2
-            m = p * r
-            buf = np.zeros(m, dtype=np.complex128)
-            np.add.at(buf, (j - int(round(kc))) % m, band)
-            sig = ifft(buf) * (m / n)
-            out[hi, k] = np.abs(sig[: n_frames * r: r])[:n_frames]
+        for k0 in range(0, N_BINS, block):
+            buf[:] = 0
+            for k in range(k0, min(N_BINS, k0 + block)):
+                f = freqs[k]
+                length = q * SR / f
+                half = 4.0 * n / length                    # band: 4 window-lengths each side
+                kc = f * n / SR
+                lo, hi_b = max(1, int(np.floor(kc - half))), min(nyq_bin, int(np.ceil(kc + half)))
+                if hi_b <= lo:
+                    continue
+                j = np.arange(lo, hi_b + 1)
+                # filter response: window / mean(window) -> 2 * L * hann_ft
+                resp = 2.0 * length * _hann_ft((j - kc) * length / n)
+                band = spec[lo:hi_b + 1] * resp / np.sqrt(length)
+                idx = (j - int(round(kc))) % p
+                if len(j) <= p:
+                    buf[k - k0, idx] = band                # consecutive indices: no overlap
+                else:
+                    buf[k - k0] = np.bincount(idx, band.real, p) + 1j * np.bincount(idx, band.imag, p)
+            sig = ifft(buf[:min(N_BINS, k0 + block) - k0], axis=1)
+            out[hi, k0:k0 + len(sig)] = np.abs(sig[:, :n_frames]) * (p / n)
     ref = out.max()
     if ref <= 0:
         return np.zeros(out.shape, dtype=np.float32)
@@ -240,39 +254,134 @@ def hcqt(y: np.ndarray, sr: int = SR) -> np.ndarray:
 # ---------------------------------------------------------------------------
 # forward pass
 
-def _conv_np(x, kern, bias, pad_t):
+def _buf(ws, key, shape):
+    """An uninitialised float32 array, reused from the workspace dict ws
+    when it already holds one of this shape (fresh pages cost a page
+    fault each, a large share of a copy into them)."""
+    if ws is None:
+        return np.empty(shape, np.float32)
+    b = ws.get(key)
+    if b is None or b.shape != shape:
+        b = ws[key] = np.empty(shape, np.float32)
+    return b
+
+
+def _pad(x, kf, pad_t, fill=None, ws=None):
+    """x (F, T, Cin) -> (F + kf - 1, T + pad_t[0] + pad_t[1], Cin): Keras
+    "same" rows in frequency ((kf-1)//2 before, the rest after) and
+    pad_t frames in time, all holding `fill` (per input channel; zeros
+    when None)."""
+    nf, n_in, cin = x.shape
+    top = (kf - 1) // 2
+    pl, pr = pad_t
+    fill = np.zeros(cin, np.float32) if fill is None else fill
+    xp = _buf(ws, ("pad", kf, cin), (nf + kf - 1, n_in + pl + pr, cin))
+    xp[:top] = fill
+    xp[top + nf:] = fill
+    xp[top:top + nf, :pl] = fill
+    xp[top:top + nf, pl + n_in:] = fill
+    xp[top:top + nf, pl:pl + n_in] = x
+    return xp
+
+
+def _stack_taps(x, kf, kt, pad_t, fill=None, ws=None):
+    """x (F, T, Cin) -> (F + kf - 1, nt, kt * Cin): row f holds input row
+    f - (kf-1)//2 with its kt time taps side by side, nt = T + pad_t[0] +
+    pad_t[1] - kt + 1, padded as _pad does. A frequency tap i of the conv
+    is then the contiguous row slice [i, i + F)."""
+    nf, n_in, cin = x.shape
+    top = (kf - 1) // 2
+    pl, pr = pad_t
+    nt = n_in + pl + pr - kt + 1
+    fill = np.zeros(cin, np.float32) if fill is None else fill
+    if pl or pr:
+        x = _pad(x, 1, pad_t, fill, ws)
+    xs = _buf(ws, ("stack", kf, kt, cin), (nf + kf - 1, nt, kt, cin))
+    xs[:top] = fill
+    xs[top + nf:] = fill
+    for j in range(kt):
+        xs[top:top + nf, :, j, :] = x[:, j:j + nt, :]
+    return xs.reshape(nf + kf - 1, nt, kt * cin)
+
+
+def _sgemm():
+    try:
+        from scipy.linalg import blas
+        return blas.sgemm
+    except ImportError:
+        return None
+
+
+def _conv_np(x, kern, bias, pad_t, fill=None, kern_fft=None, ws=None):
     """x (F, T, Cin) -> (F, T + pad_t[0] + pad_t[1] - kt + 1, Cout).
     Keras "same" in frequency (pad (kf-1)//2 before, the rest after);
-    pad_t zeros in time (the rest is "valid", the caller brings context)."""
+    pad_t frames in time (the rest is "valid", the caller brings context).
+    Padding is zeros, or `fill` per input channel (see _plan). kern_fft
+    is the precomputed kernel spectrum of the tall-kernel path; ws a
+    dict of work buffers kept between calls (the result may live in it,
+    under a key of this kernel's shape: copy it out before the next call
+    with the same shape)."""
     kf, kt, cin, cout = kern.shape
-    top = (kf - 1) // 2
-    xp = np.pad(x, ((top, kf - 1 - top), pad_t, (0, 0)))
     nf = x.shape[0]
-    nt = xp.shape[1] - kt + 1
+    nt = x.shape[1] + pad_t[0] + pad_t[1] - kt + 1
+    kk = kt * cin
     if kf > 8:
-        # tall kernel (70 bins): correlation along frequency by FFT, the
-        # time taps stacked as channels
+        # tall kernel (70 bins): correlation along frequency by FFT of the
+        # padded input; a time tap is a frame shift of its spectrum
         rfft, irfft = _rfft_pair()
-        xc = np.concatenate([xp[:, j:j + nt, :] for j in range(kt)], axis=2)   # (Fp, nt, kt*cin)
-        kc = kern.reshape(kf, kt * cin, cout)
-        nfft = 1 << int(np.ceil(np.log2(xp.shape[0])))
-        xf = rfft(xc, nfft, axis=0).astype(np.complex64)          # (W, nt, kt*cin)
-        kfq = np.conj(rfft(kc, nfft, axis=0)).astype(np.complex64)  # (W, kt*cin, cout)
-        yf = np.matmul(xf, kfq)
-        out = irfft(yf, nfft, axis=0)[:nf].astype(np.float32)
-        return out + bias
-    if kf * kt * cin <= 256:
+        nfft = _tall_nfft(nf, kf)
+        if kern_fft is None:
+            kern_fft = _kernel_fft(kern, nfft)
+        kj = kern_fft.reshape(kern_fft.shape[0], kt, cin, cout)
+        xf = rfft(_pad(x, kf, pad_t, fill, ws), nfft, axis=0)       # (W, T', cin), complex64
+        yf = np.matmul(xf[:, 0:nt], kj[:, 0])                        # (W, nt, cout)
+        for j in range(1, kt):
+            yf += np.matmul(xf[:, j:j + nt], kj[:, j])
+        out = irfft(yf, nfft, axis=0)[:nf].astype(np.float32, copy=False)
+        out += bias
+        return out
+    xs = _stack_taps(x, kf, kt, pad_t, fill, ws)             # (Fp, nt, kt*cin)
+    out = _buf(ws, ("out", kf, kt, cin, cout), (nf * nt, cout))
+    if kf * kk <= 256:
         # few input channels: one GEMM over every tap
-        cols = np.concatenate([xp[i:i + nf, j:j + nt, :] for i in range(kf) for j in range(kt)], axis=2)
-        return (cols.reshape(-1, kf * kt * cin) @ kern.reshape(kf * kt * cin, cout)
-                ).reshape(nf, nt, cout) + bias
-    # one contiguous copy per time tap; a frequency tap is then a row slice
-    out = np.broadcast_to(bias, (nf * nt, cout)).astype(np.float32, copy=True)
-    for j in range(kt):
-        xs = np.ascontiguousarray(xp[:, j:j + nt, :]).reshape(-1, cin)
+        cols = _buf(ws, ("cols", kf, kt, cin), (nf, nt, kf, kk))
         for i in range(kf):
-            out += xs[i * nt:(i + nf) * nt] @ kern[i, j]
+            cols[:, :, i, :] = xs[i:i + nf]
+        np.matmul(cols.reshape(-1, kf * kk), kern.reshape(kf * kk, cout), out=out)
+        out += bias
+        return out.reshape(nf, nt, cout)
+    sgemm = _sgemm()
+    if sgemm is not None:
+        # one GEMM per frequency tap (a row shift of the stack), each
+        # added into the output by BLAS (beta = 1); the row-major arrays
+        # are handed over as their Fortran-order transposes
+        w = kern.reshape(kf, kk, cout)
+        out[:] = bias
+        for i in range(kf):
+            r = sgemm(1.0, w[i].T, xs[i:i + nf].reshape(-1, kk).T, 1.0, out.T, overwrite_c=1)
+            if not np.may_share_memory(r, out):
+                out[:] = r.T                                 # a copy came back
+        return out.reshape(nf, nt, cout)
+    # without scipy: one GEMM against every frequency tap at once (kf *
+    # cout columns), then the taps' outputs summed along their row shift
+    w = kern.reshape(kf, kk, cout).transpose(1, 0, 2).reshape(kk, kf * cout)
+    y = _buf(ws, ("wide", kf, kt, cin, cout), ((nf + kf - 1) * nt, kf * cout))
+    np.matmul(xs.reshape(-1, kk), w, out=y)
+    m = nf * nt
+    np.add(y[0:m, 0:cout], bias, out=out)
+    for i in range(1, kf):
+        out += y[i * nt:i * nt + m, i * cout:(i + 1) * cout]
     return out.reshape(nf, nt, cout)
+
+
+def _tall_nfft(nf, kf):
+    return 1 << int(np.ceil(np.log2(nf + kf - 1)))
+
+
+def _kernel_fft(kern, nfft):
+    kf, kt, cin, cout = kern.shape
+    rfft, _irfft = _rfft_pair()
+    return np.conj(rfft(kern.reshape(kf, kt * cin, cout), nfft, axis=0)).astype(np.complex64)
 
 
 def _rfft_pair():
@@ -284,29 +393,71 @@ def _rfft_pair():
         return np.fft.rfft, np.fft.irfft
 
 
-def _predict_np(h, layers, chunk=192):
+def _plan(layers, n_freq):
+    """Fold every batch norm into the conv after it. With s, b the BN
+    scale and shift, conv(pad0(s*x + b)) equals conv'(pad_v(x)) + c where
+    conv' has the kernel scaled by s per input channel, pad_v pads with
+    v = -b/s (so s*v + b = 0, the zero the net pads with) and c is the
+    kernel summed against b over all taps. Needs s != 0; a BN with a zero
+    scale stays a separate step. Returns (kern, bias, act, fill, bn,
+    kern_fft) per conv."""
+    steps, pending = [], None
+    for layer in layers:
+        if layer[0] == "bn":
+            pending = layer
+            continue
+        _kind, kern, bias, act = layer
+        kern = np.asarray(kern, np.float32)
+        bias = np.asarray(bias, np.float32)
+        fill, bn = None, None
+        if pending is not None:
+            s, b = pending[1].astype(np.float64), pending[2].astype(np.float64)
+            if np.all(s != 0):
+                k64 = kern.astype(np.float64)
+                bias = (bias + np.einsum("ijco,c->o", k64, b)).astype(np.float32)
+                kern = (k64 * s[None, None, :, None]).astype(np.float32)
+                fill = (-b / s).astype(np.float32)
+            else:
+                bn = pending
+            pending = None
+        kf = kern.shape[0]
+        kfft = _kernel_fft(kern, _tall_nfft(n_freq, kf)) if kf > 8 else None
+        steps.append((kern, bias, act, fill, bn, kfft))
+    if pending is not None:
+        raise SalienceError("network ends in a batch norm")
+    return steps
+
+
+def _predict_np(h, layers, chunk=256, workers=None):
     """h (6, 360, T) -> salience (360, T), in time chunks with TIME_CONTEXT
     frames of context; at the true start and end of the signal each layer
-    pads with zeros in time, as one Keras pass over the whole input does."""
-    x_all = np.ascontiguousarray(h.transpose(1, 2, 0))       # (F, T, C)
+    pads with zeros in time, as one Keras pass over the whole input does.
+    Chunks run on `workers` threads (env TUNE_SALIENCE_THREADS, default
+    2): the copies and sums between the BLAS calls are single
+    threaded, so a few chunks at once keep the cores busy. Every chunk
+    is computed the same way whatever the thread count."""
+    x_all = np.ascontiguousarray(h.transpose(1, 2, 0), dtype=np.float32)   # (F, T, C)
     n_t = x_all.shape[1]
+    steps = _plan(layers, x_all.shape[0])
     out = np.zeros((x_all.shape[0], n_t), dtype=np.float32)
-    for s in range(0, n_t, chunk):
+
+    local = threading.local()
+
+    def run(s):
+        ws = local.__dict__.setdefault("ws", {})
         e = min(n_t, s + chunk)
         a, b = max(0, s - TIME_CONTEXT), min(n_t, e + TIME_CONTEXT)
         x = x_all[:, a:b, :]
         left, right = s - a, b - e           # context frames still to be consumed
-        for layer in layers:
-            if layer[0] == "bn":
-                x = x * layer[1] + layer[2]
-                continue
-            _kind, kern, bias, act = layer
+        for kern, bias, act, fill, bn, kfft in steps:
+            if bn is not None:
+                x = x * bn[1] + bn[2]
             ht = (kern.shape[1] - 1) // 2
             # at the true start/end each layer zero pads ("same"); inside
             # the signal it is "valid" and eats ht frames of context
             pl = ht if a == 0 else 0
             pr = ht if b == n_t else 0
-            x = _conv_np(x, kern, bias, (pl, pr))
+            x = _conv_np(x, kern, bias, (pl, pr), fill, kfft, ws)
             left -= 0 if pl else ht
             right -= 0 if pr else ht
             if act == "relu":
@@ -314,6 +465,25 @@ def _predict_np(h, layers, chunk=192):
             else:
                 x = 1.0 / (1.0 + np.exp(-x))
         out[:, s:e] = x[:, left: x.shape[1] - right, 0]
+
+    if workers is None:
+        workers = int(os.environ.get("TUNE_SALIENCE_THREADS") or min(2, os.cpu_count() or 1))
+    workers = max(1, workers)
+    if workers > 1:
+        # a multiple of `workers` chunks of at most `chunk` frames, so no
+        # thread idles at the end
+        n_chunks = -(-n_t // chunk)
+        n_chunks = -(-n_chunks // workers) * workers
+        chunk = max(1, -(-n_t // n_chunks))
+    starts = list(range(0, n_t, chunk))
+    workers = min(workers, len(starts))
+    if workers == 1:
+        for s in starts:
+            run(s)
+    else:
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(workers) as ex:
+            list(ex.map(run, starts))
     return out
 
 
@@ -369,21 +539,49 @@ def _cached_layers():
     return _LAYERS[p]
 
 
+_MEMO = {}                 # in-process maps by audio key, oldest first
+
+
+def _memo_budget() -> int:
+    """Bytes of salience maps kept in memory (env TUNE_SALIENCE_MEMO_MB,
+    default 256; 0 turns the memo off). A 3-minute track takes 23 MB."""
+    try:
+        return int(float(os.environ.get("TUNE_SALIENCE_MEMO_MB", "256")) * 2 ** 20)
+    except ValueError:
+        return 256 * 2 ** 20
+
+
 def salience(y: np.ndarray, sr: int, cache_dir: Optional[str] = None) -> np.ndarray:
     """Melody salience (360, frames) of a signal. cache_dir (or env
-    TUNE_SALIENCE_CACHE) keeps maps by audio hash."""
+    TUNE_SALIENCE_CACHE) keeps maps by audio hash on disk (float16). In
+    one process the maps are also kept in memory (see _memo_budget), so
+    the same audio never runs through the net twice; a repeat call
+    returns what it would without the memo (with a cache_dir, the
+    float16 map the cache file holds)."""
     cache_dir = cache_dir or os.environ.get("TUNE_SALIENCE_CACHE")
-    key = None
+    a = np.ascontiguousarray(np.asarray(y, dtype=np.float32))
+    key = hashlib.sha1(a.tobytes() + str(sr).encode() + WEIGHTS_SHA256.encode()).hexdigest()[:20]
+    budget = _memo_budget()
+    mkey = (key, weights_path(), cache_dir or "")
+    if budget > 0 and mkey in _MEMO:
+        _MEMO[mkey] = _MEMO.pop(mkey)                      # most recently used last
+        return _MEMO[mkey].copy()
+    sal = keep = None
     if cache_dir:
-        a = np.ascontiguousarray(np.asarray(y, dtype=np.float32))
-        key = hashlib.sha1(a.tobytes() + str(sr).encode() + WEIGHTS_SHA256.encode()).hexdigest()[:20]
         p = os.path.join(cache_dir, key + ".npy")
         if os.path.isfile(p):
-            return np.load(p)
-    sal = predict(hcqt(y, sr))
-    if key:
-        os.makedirs(cache_dir, exist_ok=True)
-        np.save(os.path.join(cache_dir, key + ".npy"), sal.astype(np.float16))
+            sal = keep = np.load(p)
+    if sal is None:
+        sal = keep = predict(hcqt(y, sr))
+        if cache_dir:
+            # a later call reads the float16 file; the memo keeps the same
+            keep = sal.astype(np.float16)
+            os.makedirs(cache_dir, exist_ok=True)
+            np.save(os.path.join(cache_dir, key + ".npy"), keep)
+    if budget > 0 and keep.nbytes <= budget:
+        _MEMO[mkey] = keep.copy()
+        while sum(v.nbytes for v in _MEMO.values()) > budget:
+            _MEMO.pop(next(iter(_MEMO)))
     return sal
 
 
