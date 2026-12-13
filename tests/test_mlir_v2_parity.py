@@ -3,12 +3,11 @@ the stem path: slide, per-instrument envelope, every drum-kit piece,
 pan/stereo output, per-instrument effects, reverb (FFT convolution), plus
 the bundled example programs.
 
-Bound: every rendered int16 sample (both channels when stereo) is within
-TOL = 3 LSB of the python backend's WAV, the same budget as
-tests/test_codegen_mlir.py. Lengths and channel counts must match exactly.
-The stem path normalizes and quantizes exactly as reference.py does, so in
-practice it matches bit for bit; the legacy single-buffer path rounds
-with lround and differs by at most 1 LSB."""
+Bound: every rendered int16 sample (both channels when stereo) must equal
+the python backend's WAV (TOL = 0 LSB). Lengths and channel counts must
+match exactly. Both the stem path and the legacy single-buffer path
+normalize and quantize exactly as reference.py does (x / peak * 0.95 in
+double, float32 cast, clip, * 32767 in float32, truncate)."""
 import sys, os
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
@@ -25,7 +24,7 @@ import reference as ref
 from codegen_mlir import generate_mlir, compile_and_run_mlir
 
 REPO = os.path.join(os.path.dirname(__file__), "..")
-TOL = 3
+TOL = 0
 MLIR_TOOLS = ("mlir-opt-21", "mlir-translate-21", "llc-21", "gcc")
 requires_mlir = pytest.mark.skipif(
     any(shutil.which(t) is None for t in MLIR_TOOLS),

@@ -2,7 +2,7 @@
 master syntax and errors, the DSP building blocks against their analytic
 behaviour (biquad response, compressor curve, limiter ceiling, BS.1770
 loudness, mid/side width), and C++ / MLIR parity with the Python render
-(C++ bit-exact, MLIR within 3 LSB)."""
+(C++ bit-exact, MLIR bit-exact too)."""
 import sys, os
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
@@ -378,4 +378,4 @@ def test_mlir_parity(name, tmp_path):
     compile_and_run_mlir(result, str(out))
     a, b = py_wav(result, tmp_path), read_wav(out)
     assert a.shape == b.shape
-    assert int(np.abs(a.astype(np.int32) - b.astype(np.int32)).max()) <= 3
+    assert int(np.abs(a.astype(np.int32) - b.astype(np.int32)).max()) == 0

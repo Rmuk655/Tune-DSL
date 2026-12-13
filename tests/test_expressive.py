@@ -3,7 +3,7 @@
 
 Covers parsing and semantic errors (with line numbers), the measured
 instantaneous frequency of the reference renderer, humanize determinism
-and bounds, C++ (0 LSB) and MLIR (<= 3 LSB) parity per feature, MIDI
+and bounds, C++ and MLIR parity (both 0 LSB) per feature, MIDI
 pitch-bend export, the SoundFont schedule, and that programs without the
 new syntax are unchanged."""
 import sys, os
@@ -326,7 +326,7 @@ def test_mlir_parity(tmp_path, name):
     from codegen_mlir import compile_and_run_mlir
     r = an(FEATURES[name])
     compile_and_run_mlir(r, str(tmp_path / "m.wav"))
-    assert max_diff(py_wav(r, tmp_path), read_wav(tmp_path / "m.wav")) <= 3
+    assert max_diff(py_wav(r, tmp_path), read_wav(tmp_path / "m.wav")) == 0
 
 
 def test_mlir_adds_mod_functions_only_when_used():

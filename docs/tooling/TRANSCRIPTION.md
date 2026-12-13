@@ -26,14 +26,27 @@ python3 transcribe_audio.py my_song.mp3 --stems -o draft.tune   # Demucs stems f
      (harmonics 2-5) sounds at more than twice its amplitude.
    - `cqt`: numpy constant-Q transform (36 bins/octave, A0 to C8), harmonic
      sum over 5 partials, peak picking with onset gating. No extra
-     dependencies.
+     dependencies. A note needs `CQT_OWN_MIN` (0.3) of its harmonic sum
+     at its own pitch, or `CQT_OWN_LOW` (0.2) when its 2nd and 3rd
+     harmonics are both there and it is a peak across pitch.
    - `mono`: one pitch at a time (spectral-flux segmentation plus
-     autocorrelation pitch), for a hummed or whistled line.
+     autocorrelation pitch), for a hummed or whistled line. A segment's
+     onset moves back to the onset envelope's peak when that peak comes
+     up to 40 ms earlier: the coarse segmentation flux peaks late on a
+     soft attack. On a full mix (`MONO_BANDS`) it reads a bass line from
+     the band under 180 Hz and a lead from a high-passed band when both
+     play at once; with `--stems` it reads each stem on its own
+     (`STEM_PITCH_MONO`).
    - `auto` (default): `basic-pitch` when available, else `cqt`.
 3. **Beats**. Spectral-flux onset envelope; autocorrelation tempogram; the
    strongest period and its binary and ternary relatives are scored with a
    log-Gaussian tempo prior (110 bpm, 0.6 octave) and folded into 60-180 bpm;
    a half-time check doubles the tempo when off-beats are as strong as beats.
+   The opposite check halves it when nothing falls between its beats
+   (midpoint onset strength under 0.2 of the beats') while the half-speed
+   pulse has played but weaker off-beats (0.3-0.8), the half is at least
+   58 bpm and the tracker holds it: an unsubdivided pulse with weak
+   alternate beats is the subdivision of a slower beat.
    When the beat tracker cannot hold the winner (more than a quarter of
    its beat intervals 15% off the period) but holds another candidate
    with at least 0.3 of its score (under 5% off), that candidate is
@@ -253,17 +266,18 @@ Measured on 2026-12-11. "synth" is the built-in reference renderer,
 "sf2" is the SoundFont renderer with FluidR3_GM.
 
 F1 per song; each cell is "measured (gate) pass/MISS". The mono method
-has no gate.
+has no gate; its column was measured again on 2026-12-13, after the fixes
+under "Ghost notes, bass in other, fast drums" below.
 
 | Song | synth basic-pitch | synth cqt | synth mono | sf2 basic-pitch | sf2 cqt |
 |---|---|---|---|---|---|
 | g1 | 1.000 (0.90) pass | 0.968 (0.90\*) pass | 0.984 | 0.806 (0.90) MISS | 0.725 (0.85) MISS |
-| g2 | 0.952 (0.90\*) pass | 0.800 (0.75\*) pass | 0.753 | 0.719 (0.80) MISS | 0.393 (0.65) MISS |
-| g3 | 0.710 (0.70) pass | 0.755 (0.70\*) pass | 0.031 | 0.765 (0.70) pass | 0.706 (0.65\*) pass |
-| g4 | 0.739 (0.65\*) pass | 0.465 (0.40) pass | 0.000 | 0.670 (0.60) pass | 0.227 (0.40) MISS |
+| g2 | 0.952 (0.90\*) pass | 0.800 (0.75\*) pass | 1.000 | 0.719 (0.80) MISS | 0.393 (0.65) MISS |
+| g3 | 0.710 (0.70) pass | 0.755 (0.70\*) pass | 0.520 | 0.765 (0.70) pass | 0.706 (0.65\*) pass |
+| g4 | 0.739 (0.65\*) pass | 0.465 (0.40) pass | 0.275 | 0.670 (0.60) pass | 0.227 (0.40) MISS |
 | g5 | 1.000 (0.95\*) pass | 0.992 (0.90\*) pass | 1.000 | 0.913 (0.80\*) pass | 0.882 (0.80\*) pass |
-| g6 (6 tempos) | 0.94-0.98 | 0.61-0.66 | | 0.84-0.88 | 0.15-0.17 |
-| g7 | 0.895 | 0.728 | 0.377 | 0.812 | 0.361 |
+| g6 (6 tempos) | 0.94-0.98 | 0.61-0.66 | 0.95-1.00 | 0.84-0.88 | 0.15-0.17 |
+| g7 | 0.895 | 0.728 | 0.836 | 0.812 | 0.361 |
 
 \* Gate raised on 2026-12-11. The spec's first gates were one number per
 song for both renderers (basic-pitch g1 0.90, g2 0.80, g3 0.70, g4 0.60,
@@ -283,7 +297,6 @@ Gates missed, and why:
 | g2 sf2 cqt, 0.65 | 0.393 | Same clarinet harmonics, which the numpy CQT cannot separate from the melody (melody track 0.0, precision 0.27). |
 | g4 sf2 cqt, 0.40 | 0.227 | Full mix with a soft-attack pad and strummed guitar: the numpy CQT misses most onsets (recall 0.17). |
 | g4 split melody, sf2 basic-pitch, 0.60 | 0.597 | The loud bass, pad and guitar pull the saw lead's basic-pitch onset and frame values under the decoder thresholds (18 of 34 lead notes found in the mix, 33 with the lead alone), and the guitar's upper partials fill the lead's register. The lead path raised it from 0.390, the melody salience model to 0.437, and the upper-band pass with the salience level and rank rules (step 5) to 0.597. Of the 14 lead notes still missed, 7 are not found even on the high-passed audio and 4 are found but lose the path to a guitar partial; a second, low-threshold decode of the full mix found more lead notes but added more false notes than it gained, and a lower frame threshold in the upper-band decode (0.2, 0.25) did the same. Stems: 0.411 (from 0.290). |
-| g6 at 60 bpm, tempo | 120 | Every beat of the riff is subdivided evenly, so the tracker is just as steady at 120 as at 60, and the tempo prior prefers 120. |
 
 Onset backtracking (2026-12-11): basic-pitch onsets of melody-range
 notes (MIDI 55 and up) move back to where the note's energy starts to
@@ -303,10 +316,274 @@ Other checks:
 |---|---|
 | g4 split, synth basic-pitch | melody 0.986 (gate 0.70\*) pass, bass 0.730 (gate 0.70) pass |
 | g4 split, sf2 basic-pitch | melody 0.597 (gate 0.60) MISS, bass 0.810 (gate 0.75\*) pass |
-| g5 triplet beats emitted as `tuplet` (gate 80%) | synth 100% (all methods) pass; sf2 92% (basic-pitch), 83% (cqt) pass, 75% (mono) |
-| g6 tempo set (60, 85, 106, 128, 150, 174) | 5/6 within 2%, 60 read as 120 (1 octave error), every renderer and method |
+| g5 triplet beats emitted as `tuplet` (gate 80%) | synth 100% (all methods) pass; sf2 92% (basic-pitch), 83% (cqt) pass, 92% (mono) |
+| g6 tempo set (60, 85, 106, 128, 150, 174) | 6/6 within 2%, every renderer and method, mix and stems (60 was read as 120 before the halving check in step 3) |
 | g7 `tempo 80 at bar 9` | found by every renderer and method |
 | g5 tempo, sf2 | 72.0 (was 97.1 before the tracker check in step 3) |
+
+Tempo halving and mono onsets (2026-12-12), before and after, from
+`eval_transcription.py --renderer synth,sf2 --methods basic-pitch,mono --stems`
+(F1 / melody / bass; every row not listed moved by under 0.001):
+
+| Row | Before | After | Note |
+|---|---|---|---|
+| g6 @ 60 tempo, all 8 renderer/method/mix-stems runs | 119.9-120.1 | 59.9-60.0 | halving check (step 3) |
+| g6 @ 60 synth basic-pitch | 0.941 / 1.000 / 0.865 | 0.941 / 1.000 / 0.914 | |
+| g6 @ 60 sf2 basic-pitch | 0.842 / 1.000 / 0.985 | 0.847 / 1.000 / 1.000 | |
+| g6 @ 60 sf2 basic-pitch, stems | 0.843 / 0.948 / 0.889 | 0.848 / 0.948 / 0.914 | |
+| g6 @ 60 cqt, synth / sf2 | 0.602 / 0.160 | 0.605 / 0.166 | melody sf2 0.00 to 0.14 |
+| g5 sf2 mono | 0.308 / 0.301 | 0.744 / 0.755 | triplet beats 75% to 92%; mono onset refinement |
+| g5 sf2 mono, stems | 0.321 / 0.316 | 0.731 / 0.742 | triplet beats 75% to 83% |
+| g1 sf2 mono, mix / stems | 0.369 / 0.350 | 0.376 / 0.376 | |
+| g4 mono, stems, drum F1 synth / sf2 | 0.498 / 0.603 | 0.538 / 0.589 | the drums sit on the grid, which the mono onsets calibrate |
+
+The g5 regression came from the mono detector: its segmentation flux
+(2048-sample frames, linear magnitude) peaks 30-50 ms into the SoundFont
+flute's soft attack, and the grid is calibrated to the detector's
+median onset, so the whole grid sat about 47 ms late. With the given
+tempo (`--tempo 72`) the grid is exactly periodic and the notes stayed
+just inside the 50 ms window (0.756); the tracked grid wobbles by
+10-15 ms, which pushed most notes out. Refined onsets put the median lag
+at +14 ms (sf2) and -21 ms (synth, was -5 ms), and both grids now land
+inside the window (`--tempo 72`: 0.761).
+
+#### Grid, mono merge, drums and cqt, before and after
+
+Second pass (2026-12-12), same command as above (F1 / part F1; cqt rows
+from `--methods cqt`, before = after the grid changes, so they show
+the cqt changes alone). Every row not listed moved by under 0.0005.
+
+| Row | Before | After | Cause of the change |
+|---|---|---|---|
+| g1 sf2 basic-pitch | 0.806 / mel 0.769 | 0.896 / mel 0.844 | steady grid on a short clip, tie fix |
+| g1 sf2 mono, mix / stems | 0.376 / 0.376 | 0.667 / 0.521 | mono merge, steady grid |
+| g5 sf2 basic-pitch, mix / stems | 0.913 / 0.892 | 0.961 / 0.938 | steady grid (triplet beats 92% to 100%) |
+| g5 sf2 mono, mix / stems | 0.744 / 0.731 | 0.922 / 0.915 | mono merge, steady grid |
+| g4 sf2 drum F1, basic-pitch / mono, stems | 0.603 / 0.589 | 0.702 / 0.702 | kick filter, kick onset, hihat threshold |
+| g4 synth drum F1, basic-pitch / mono, stems | 0.536 / 0.538 | 0.546 / 0.551 | same |
+| g4 synth basic-pitch | 0.767 / bass 0.730 | 0.771 / bass 0.750 | steady grid |
+| g4 synth basic-pitch, stems | 0.748 / chords 0.677 | 0.744 / chords 0.670 | steady grid |
+| g4 sf2 basic-pitch, stems | 0.645 / mel 0.411 / chords 0.583 | 0.636 / mel 0.438 / chords 0.569 | steady grid |
+| g4 sf2 mono, mix / stems | 0.168 / 0.204 | 0.171 / 0.206 | mono merge |
+| g2 synth basic-pitch | 0.952 / bass 0.941 | 0.952 / bass 0.914 | steady grid |
+| g3 synth mono, mix / stems | 0.031 / 0.031 | 0.033 / 0.033 | mono merge |
+| g6 @ 85 sf2 basic-pitch | 0.879 | 0.884 | tie fix |
+| g6 @ 106 / 128 sf2 mono (mix and stems) | 0.375 | 0.370 | mono merge (bass up, melody down) |
+| g6 @ 150 sf2 mono (mix and stems) | 0.375 | 0.355 | mono merge: repeated eighths at 200 ms |
+| g6 @ 174 sf2 mono, mix / stems | 0.328 / 0.344 | 0.315 / 0.333 | same, 172 ms |
+| g2 sf2 cqt | 0.382 / mel 0.727 | 0.430 / mel 0.828 | cqt pitch cap |
+| g6 sf2 cqt (60, 85, 106, 128, 150, 174) | 0.137-0.166 | 0.188-0.228 | cqt pitch cap, high-harmonic ghosts |
+| g6 synth cqt (60, 85, 106, 150) | 0.605-0.649 | 0.615-0.656 | high-harmonic ghosts |
+| g4 synth / sf2 cqt | 0.474 / 0.227 | 0.478 / 0.220 | high-harmonic ghosts |
+| g7 sf2 cqt | 0.361 | 0.364 | |
+
+Causes and fixes:
+
+- Halving false positives (`HALF_GAP_CHECK`). An accented 120 bpm piece
+  (every beat played, beats 2 and 4 at 0.5-0.7 of beats 1 and 3) has
+  the profile of a subdivided 60 bpm pulse, so the halving check read it
+  as 60. A real subdivision leaves some weak beats empty: halving now
+  also needs the share of empty weak beats (peak under 0.2 of the strong
+  beats' median) to exceed the share of empty strong beats by
+  `HALF_GAP` (0.25). g6 at 60 has 0.48-0.50 and still halves; the
+  accented 120 pieces have 0 and stay at 120; g6 at 128 stays 128.
+- Short clips never got the steady grid (`STEADY_SHORT`). The steadiness
+  test needs two 16 s windows, so g1 and g5 (triplets), both under
+  32 s, kept the DP tracker's wobbling beats. A clip under 32 s now uses
+  windows of half its length (at least 8 s). A 4/3 window ratio counts
+  as dotted accents only if the window keeps `STEADY_POLY_MIN` (0.4) of
+  its peak at the beat period, so a 100-to-75 bpm change in a 22 s clip
+  is still a tempo change.
+- The constant grid read 0.1-0.2% slow (`CONST_GRID_TIES`). The beat
+  strength takes the envelope peak within a frame either side, so a band
+  of tempos and phases scores the same and the first strict maximum won
+  (99.82 bpm for 100: 40 ms off over 20 s). Grids within 1% of the best
+  are ties; the middle tempo and its middle phase win.
+- Mono splits on a held note (`MONO_MERGE`). The segmenter splits a
+  SoundFont flute on every vibrato or tremolo pulse (g1: 74 segments
+  for 31 notes). Same-pitch segments now merge when the level does not
+  dip under half the quieter side's peak and the split comes within
+  `MONO_MERGE_MAX` (280 ms) of the previous one. Level alone does not
+  tell a pulse from a re-played SoundFont bass note (g7 lost 0.11 with
+  no time limit), and the limit cannot tell a pulse from fast repeats:
+  same-pitch eighths at 150-174 bpm (g6) merge, -0.01 to -0.02.
+- g4 drum F1 on the sf2 drum stem (`DRUM_KICK_LOW`, `DRUM_KICK_ONSET`,
+  `DRUM_HAT_THRESH`). Three causes: a snare's 150-400 Hz body fires the
+  kick component (a false kick has under 0.5 of the body band's attack
+  below 150 Hz, a real kick 6 or more); the kick activation peaks
+  46-52 ms after the click, so a kick moves back to the broadband flux
+  peak up to 70 ms before it; plain hihats sit at 0.18-0.4 of a
+  snare-boosted strong level, under the 0.3 threshold (0.2 for hihat).
+  Calibrating the grid to the drum hits instead of the mono onsets
+  (`DRUM_GRID_CALIB`, off) did not help: the grids differed by 4-6 ms.
+- cqt on sf2 (`CQT_MAX_MIDI`, `CQT_HIGH_GHOSTS`). The SoundFont guitar
+  and bass have strong 7th-8th harmonics: 60% of the g6 cqt notes were
+  ghosts at midi 91-105 or 34-36 semitones over a sounding note. Notes
+  above C7 are dropped (the test songs reach 88), and a note 34 or 36
+  semitones over a note with 3x its salience is a ghost (2x, as for the
+  lower harmonics, cost g4 sf2 0.014).
+- Synth mono onsets read about 21 ms early (the centred 2048-sample
+  flux window peaks before a sharp attack). The grid is calibrated to
+  the median onset, so the offset cancels and the synth mono rows stay
+  at 0.97-1.0; no change was made.
+
+#### Mono on mixes and stems, cqt weak fundamentals, drum fallback, before and after
+
+Third pass (2026-12-12), same commands as above (F1 / part F1). Before
+is the second pass's result. Every row not listed moved by under 0.0005;
+basic-pitch notes did not move at all.
+
+| Row | Before | After | Change |
+|---|---|---|---|
+| g6 mono, mix, synth (all 6 tempos) | 0.125-0.156, melody 0.00 | 1.000 | `MONO_BANDS` |
+| g6 mono, mix, sf2 (all 6 tempos) | 0.315-0.422, melody 0.00 | 0.962-0.988 | `MONO_BANDS` |
+| g6 mono, stems, synth (all 6 tempos) | 0.125-0.172 | 0.963-1.000 | `STEM_PITCH_MONO` |
+| g6 mono, stems, sf2 (all 6 tempos) | 0.333-0.422 | 0.975 | `STEM_PITCH_MONO` |
+| g2 mono, mix, synth / sf2 | 0.753 / 0.356 | 1.000 / 0.833 | `MONO_BANDS` |
+| g2 mono, stems, synth / sf2 | 0.753 / 0.360 | 0.833 / 0.907 | `STEM_PITCH_MONO` (synth bass 0.560 to 0.550) |
+| g3 mono, mix, synth / sf2 | 0.033 / 0.193 | 0.542 / 0.544 | `MONO_BANDS` |
+| g3 mono, stems, synth / sf2 | 0.033 / 0.193 | 0.329 / 0.575 | `STEM_PITCH_MONO` (sf2 chords 0.036 to 0.000) |
+| g4 mono, mix, synth / sf2 | 0.000 / 0.171 | 0.114 / 0.264 | `MONO_BANDS` (bass) |
+| g4 sf2 mono, stems | 0.206 | 0.254 | `STEM_PITCH_MONO` (bass 0.720 to 0.833) |
+| g7 mono, mix, synth / sf2 | 0.377 / 0.480 | 0.867 / 0.887 | `MONO_BANDS` |
+| g7 mono, stems, synth / sf2 | 0.377 / 0.460 | 0.869 / 0.730 | `STEM_PITCH_MONO` |
+| g4 synth drum F1, basic-pitch / mono, stems | 0.546 / 0.551 | 0.642 / 0.642 | `DRUM_FALLBACK_HPSS`, `DRUM_FALLBACK_THRESH` |
+| g6 sf2 cqt (60, 85, 106, 128, 150, 174) | 0.188-0.228 | 0.252-0.410 | `CQT_OWN_LOW` (bass 0.60-0.80 to 0.81-0.93) |
+| g2 sf2 cqt | 0.430 | 0.516 | `CQT_OWN_LOW` (bass 0.538 to 0.867) |
+| g3 sf2 / synth cqt | 0.721 / 0.769 | 0.740 / 0.781 | `CQT_OWN_LOW` (bass) |
+| g4 sf2 / synth cqt | 0.220 / 0.478 | 0.298 / 0.484 | `CQT_OWN_LOW` (sf2 bass 0.480 to 0.724) |
+| g7 sf2 cqt | 0.364 | 0.484 | `CQT_OWN_LOW` (bass 0.489 to 0.667) |
+| g2 synth cqt | 0.817 | 0.800 | `CQT_OWN_LOW`: one bass note read 90 ms late |
+| g6 @ 150 / 174 synth cqt | 0.638 / 0.628 | 0.630 / 0.586 | `CQT_OWN_LOW`: bass notes found, but quantized a 16th late |
+
+Net over all rows: mono F1 +22.19 (melody +31.24, bass +16.15), cqt F1
++1.13 (bass +1.79), drum F1 +0.19.
+
+Causes and fixes:
+
+- Mono on stems read the summed stems (`STEM_PITCH_MONO`). With
+  `STEM_PITCH = "hybrid"` the notes come from the stems summed back, and
+  a one-f0 detector reads only the louder bass from that sum: every mono
+  stems row had melody F1 0.00. The mono method now reads each stem on
+  its own (`STEM_PITCH_MONO = "stems"`; empty string: follow
+  `STEM_PITCH`).
+- Mono on a mix locked onto the bass (`MONO_BANDS`). Autocorrelation
+  picks the bass period, or a 2nd-4th bass harmonic, whenever bass and
+  lead sound together. When the band under `MONO_BAND_LOW_HZ` (180 Hz)
+  holds at least `MONO_BAND_MIN_RMS` (0.15) of the mix level and gives
+  4 or more bass notes, the lead is read from the mix high-passed at
+  `MONO_BAND_HARM` (3.5) times the median bass f0 (at least 200 Hz),
+  searching f0 down to `MONO_BAND_FLOOR` (0.7) of that corner, and the
+  split is kept only if at least `MONO_BAND_OVERLAP` (0.5) of the lead
+  notes sound over a bass note. A corner at 3.0x the bass and a floor of
+  0.9 gave g3 sf2 0.444 and g7 sf2 0.790; 3.5x / 0.7 gives 0.544 and
+  0.887, but costs g7 synth 0.026 (its triangle lead has weak upper
+  harmonics, so some notes fall under the high-pass).
+- Synth drums on the mix fallback (`DRUM_FALLBACK_HPSS`,
+  `DRUM_FALLBACK_THRESH`). With the drum stem silent, the three drum
+  components took the strums, pad and lead as well: the pitched parts
+  alone gave 138 hits. A soft median-filter percussive mask
+  (`DRUM_HPSS_TIME` 0.2 s against `DRUM_HPSS_BINS` 17 bins,
+  `DRUM_HPSS_POWER` 1) removes the held partials, and the peak
+  thresholds are doubled, as the masked mix still keeps strum attacks.
+  The mask alone gave 0.588, the doubled thresholds without it 0.43.
+  Hits 60-70 ms apart from the summed synth parts, which quantize to the
+  16ths between the eighth-note hihats, are the main remaining error.
+- cqt missed weak fundamentals (`CQT_OWN_LOW`, `CQT_ODD_RATIO`). The
+  SoundFont saw bass and guitar carry more energy at the 2nd harmonic
+  than at the fundamental, so the own-energy gate (0.3 of the harmonic
+  sum) dropped the real note and kept its octave. Lowering the gate to
+  0.2 for all notes gained 0.56 net but brought sub-harmonic ghosts
+  back on synth (g2 synth bass 0.903 to 0.690). The lower gate now needs
+  both the 2nd and 3rd harmonics at comparable levels (each at least
+  0.3 of the other) and a peak across pitch: the ghost a 12th or an
+  octave under a real note lacks one of the two partials, and a low
+  note's spread into the next semitone is no peak.
+- Lower harmonic-ghost ratio for bass notes, tried and dropped. Removing
+  basic-pitch notes 24 or 28 semitones over a bass note at 1.4x (not
+  2x) its amplitude cut g4 chord false positives (sf2 chords +0.015)
+  but also melody notes two octaves over the bass (g6 melody 1.00 to
+  0.96, g7 synth 0.78 to 0.44; net F1 -0.67; at 1.0x, -3.23).
+- g4 sf2 lead (basic-pitch melody 0.597 mix, 0.438 stems) is not a
+  selection error: 8 of the missed lead notes are not in basic-pitch's
+  output at all, and the melody salience at those pitches is 0.00-0.09.
+  The saw lead is masked by the guitar and pad in the SoundFont mix. 3
+  more are lead notes the split gives to chords. The g4 sf2 chord part
+  has 158 notes for 108; most false ones are re-onsets of held pad and
+  guitar notes (39) and bass harmonics (13); onset-posterior features did not separate the
+  re-onsets from real re-strikes.
+
+#### Ghost notes, bass in other, fast drums
+
+Measured on 2026-12-13 with `--methods mono --stems` on g4, g6 and g7,
+both renderers (32 runs), before and after these changes:
+
+- Ghost notes. A segment no longer than the attack lead puts its onset
+  at its own end, so it became a zero-length note, mostly at the pitch
+  of the note before it, just before each note change (a mono bass read
+  0.865 F1 in `tests/test_transcribe_mono.py`). `detect_mono` now drops
+  such a segment when it repeats the previous pitch, unless the merge or
+  glide steps extend it.
+- Bass in "other". Demucs leaves a synth render all in "other" (no bass
+  stem). With no bass stem, "other" is now read as a mix, so the mono
+  method splits it into bass and lead bands (`MONO_BANDS`).
+- Fast drums. The duplicate-hit drop (`DRUM_DUP_GAP`, 0.1 s) would also
+  drop real 16ths over 120 bpm. `transcribe_stems` re-detects the hits
+  with a gap of `DRUM_DUP_16TH` (0.8) of a 16th at the fastest tempo
+  when that is shorter (a 170 bpm 16th hihat test keeps 90% of hits;
+  the 0.1 s gap keeps fewer).
+- Grid ties. `_constant_grid` sorts a tied run of beat candidates by
+  their real offset (no change on the songs).
+- Bass under a low pad. The g4 pad holds E3/F3 (165-175 Hz), inside the
+  bass band (under `MONO_BAND_LOW_HZ`, 180 Hz), and pulls the bass f0
+  off (C3 read as D3, G2 as F2; 6 of 32 bass notes right on synth).
+  Each bass segment is read again through a 140 Hz low-pass
+  (`MONO_BASS_ALT_HZ`); that reading wins when it is under C3
+  (`MONO_BASS_ALT_MAX_HZ`) and not an octave of the first one. g4 synth
+  mono (mix): bass F1 0.19 to 0.69, note F1 0.114 to 0.283; no other
+  run of the 24 mono runs on g1-g7 changes. Tried and dropped: a fixed
+  140 or 150 Hz corner (g4 bass 0.93, but g2 and g6 bass lines reach
+  the pad's range: mean F1 -0.002 to -0.004); letting the 140 Hz
+  reading win on octaves too (g4 sf2 bass 0.81, g7 sf2 F1 0.804 to
+  0.695, mean -0.003); the same trick on the lead band, a second band
+  high-passed at 500-700 Hz (it reads the 3rd harmonic of lower leads:
+  g6 sf2 melody to 0.0, mean F1 -0.15 to -0.26).
+- Kick on the bass attack. The g4 kick lands on every bass downbeat
+  and its 50-55 Hz thump read as the bass (C3 and A2 read as G#1 and
+  A1); the hihat 8ths then split the held note into same-pitch pieces
+  that no longer merge with the mis-read head. A bass-band segment's
+  f0 is now read from 0.12 s after its start (`MONO_BASS_PITCH_SKIP`,
+  when the segment is long enough). Bass F1 on the 24 mono mix runs:
+  g2 sf2 0.938 to 1.0 (no drums: the SoundFont bass's attack), g4 sf2
+  0.714 to 0.829, g6 sf2 at 60 bpm 0.969 to 1.0, g4 synth 0.688 to
+  0.656; mean note F1 0.8385 to 0.8407. Skips of 0.05-0.2 s were
+  tried; 0.12 is best. A kick that rings 150 ms or longer still wins
+  (a synthetic test: bass F1 0.0-0.18 with the skip, 0.0-0.33
+  without), so this helps short kicks and bass attacks only.
+
+| Run | Before | After |
+|---|---|---|
+| mean note F1 (32 runs) | 0.827 | 0.870 |
+| mean melody / bass F1 | 0.839 / 0.912 | 0.844 / 0.953 |
+| g4 synth mono, stems | 0.000 | 0.279 |
+| g4 synth mono (mix) | 0.113 | 0.275 |
+| g4 sf2 mono (mix), note / bass F1 | 0.262 / 0.714 | 0.294 / 0.829 |
+| g6 synth mono, 6 tempos | 0.87-0.96 | 0.95-1.00 |
+| g6 sf2 mono at 60 / 85 bpm | 0.811 / 0.826 | 0.859 / 0.859 |
+| g7 sf2 mono | 0.791 | 0.804 |
+| g7 synth mono, stems | 0.893 | 0.905 |
+| g7 synth mono | 0.863 | 0.836 |
+| g4 drum F1, sf2 / synth | 0.741 / 0.739 | 0.741 / 0.739 |
+| g2 / g3 synth mono (mix, no stems) | 0.917 / 0.513 | 1.000 / 0.520 |
+
+g7 synth mono is the one loss. The lead band's high-pass corner is
+`MONO_BAND_HARM` times the median bass pitch. The ghost notes pulled
+that median from MIDI 45 down to 43, so g7 read its lead through a
+lower corner; the median weighted by note length is 45 with or without
+the ghosts. Lowering `MONO_BAND_HARM` to win it back (3.1 or 3.3, not
+3.5) moves g7 synth mono to 0.879-0.886 but g7 sf2 mono down to
+0.699-0.780 and the g4 melody to 0.0; the mean moves by 0.001-0.002, so
+the corner stays.
 
 ### With stems
 
@@ -414,11 +691,11 @@ Drum-hit F1 (onset within 50 ms, same class):
 | kit only, sf2 render | 0.77 | gate 0.65 |
 | kit + bass + keys, synth, Demucs drum stem | 0.70 | |
 | kit + bass + keys, sf2, Demucs drum stem | 0.72 | |
-| g4 sf2, Demucs drum stem, quantized in the `.tune` | 0.60 | any piece 0.68; bass bleed doubles the kicks (32 found for 16) |
-| g4 synth | 0.54 | Demucs leaves the synth drums in "other" (drum stem RMS 0.001); the mix fallback finds them (any piece 0.59; was 0.00) |
+| g4 sf2, Demucs drum stem, quantized in the `.tune` | 0.74 | any piece 0.84; stem bleed repeats hits 85-100 ms later, and the duplicate drop removes them (0.72 without it) |
+| g4 synth | 0.74 | Demucs leaves the synth drums in "other" (drum stem RMS 0.001); the mix fallback finds them after a percussive mask (any piece 0.77; 0.54 without the mask, 0.00 before the fallback) |
 
-Tempo with stems matched the mix run on every song (including the one
-miss: g6 at 60 read as 120); the drum stem's onsets
+Tempo with stems matched the mix run on every song (g6 at 60 included);
+the drum stem's onsets
 matter more on real recordings (below).
 
 ### Real recording
@@ -471,7 +748,7 @@ recording (no reverb, no noise, no mixing): treat them as upper bounds.
   kick drum can show up as a low bass note.
 - With `--stems`, drums are only as good as the separation: Demucs leaves
   the synth renderer's drums in `other`, and the fallback to the mix
-  (g4 synth drum F1 0.54) is less exact than a drum stem; bass bleeding
+  (g4 synth drum F1 0.64) is less exact than a drum stem; bass bleeding
   into the drum stem reads as extra kicks.
 - Strong odd harmonics (square or clarinet-like timbres) are sometimes read
   as extra notes a twelfth up, and they can mask a melody note at that pitch.

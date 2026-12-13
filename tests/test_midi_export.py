@@ -49,18 +49,16 @@ def test_export_produces_valid_midi_file(tmp_path):
 
 
 @requires_mido
-def test_tempo_meta_event_matches_source():
-    import tempfile
+def test_tempo_meta_event_matches_source(tmp_path):
     src = "tempo 140\ninstrument lead = sine\npattern m { note C4 : 1/4 }\nplay lead m\n"
     result = analyze(parse(src))
-    with tempfile.TemporaryDirectory() as tmp:
-        path = os.path.join(tmp, "out.mid")
-        export_midi(result, path)
-        mid = mido.MidiFile(path)
-        tempo_msgs = [m for m in mid.tracks[0] if m.type == "set_tempo"]
-        assert len(tempo_msgs) == 1
-        bpm = mido.tempo2bpm(tempo_msgs[0].tempo)
-        assert abs(bpm - 140) < 0.01
+    path = str(tmp_path / "out.mid")
+    export_midi(result, path)
+    mid = mido.MidiFile(path)
+    tempo_msgs = [m for m in mid.tracks[0] if m.type == "set_tempo"]
+    assert len(tempo_msgs) == 1
+    bpm = mido.tempo2bpm(tempo_msgs[0].tempo)
+    assert abs(bpm - 140) < 0.01
 
 
 @requires_mido

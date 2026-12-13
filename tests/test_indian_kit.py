@@ -211,12 +211,12 @@ def test_cpp_parity_pattern(tmp_path):
 @requires_mlir
 @pytest.mark.parametrize("piece", PIECES)
 def test_mlir_parity_each_piece(tmp_path, piece):
-    assert _mlir_vs_python(_single(piece), tmp_path) <= 3
+    assert _mlir_vs_python(_single(piece), tmp_path) == 0
 
 
 @requires_mlir
 def test_mlir_parity_pattern(tmp_path):
-    assert _mlir_vs_python(PATTERN, tmp_path) <= 3
+    assert _mlir_vs_python(PATTERN, tmp_path) == 0
 
 
 def test_mlir_one_function_per_tuned_voice():

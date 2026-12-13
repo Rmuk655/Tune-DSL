@@ -2,7 +2,8 @@
 the HCQT input, the convolution code, the weight layout, the f0 and note
 decoding, and the fallback to the note-path melody when the weights are
 missing. Tests that need the weights file skip without it; they run the
-network only on short tones."""
+network on short tones, and the torch-vs-NumPy check also on one rendered
+eval song (torch tests skip where torch is not installed)."""
 import os
 import sys
 from fractions import Fraction as F
@@ -161,6 +162,51 @@ def test_torch_and_numpy_forward_agree():
     a = ms.predict(h, backend="numpy")
     b = ms.predict(h, backend="torch")
     np.testing.assert_allclose(a, b, atol=1e-4)
+
+
+@needs_weights
+def test_torch_forward_keeps_tf32_off_and_restores_the_flag():
+    """On a GPU cuDNN would run the convolutions in TF32 (about 2e-4 off
+    the NumPy map); the torch forward turns that off for its own pass only."""
+    torch = pytest.importorskip("torch")
+    before = torch.backends.cudnn.allow_tf32
+    seen = []
+    real_conv2d = torch.nn.functional.conv2d
+
+    def spy(*args, **kwargs):
+        seen.append(torch.backends.cudnn.allow_tf32)
+        return real_conv2d(*args, **kwargs)
+
+    torch.nn.functional.conv2d = spy
+    try:
+        ms.predict(ms.hcqt(_tone(220.0, sec=0.3), SR), backend="torch")
+    finally:
+        torch.nn.functional.conv2d = real_conv2d
+    assert seen and not any(seen)
+    assert torch.backends.cudnn.allow_tf32 == before
+
+
+@needs_weights
+def test_torch_and_numpy_agree_on_an_eval_song():
+    """A whole rendered eval song (19 s, one melody line): the maps agree
+    within 1e-4 and decode to the same notes."""
+    pytest.importorskip("torch")
+    from audio_io import resample
+    from parser import parse
+    from semantic import analyze
+    import reference as ref
+    with open(os.path.join(ROOT, "examples", "eval", "g1_mono_melody.tune")) as f:
+        y = ref.render_program(analyze(parse(f.read())))
+    y = resample(np.asarray(y, np.float32), ref.SAMPLE_RATE, SR)
+    h = ms.hcqt(y, SR)
+    a = ms.predict(h, backend="numpy")
+    b = ms.predict(h, backend="torch")
+    np.testing.assert_allclose(a, b, atol=1e-4)
+    na = ms.f0_notes(ms.decode_f0(a), a)
+    nb = ms.f0_notes(ms.decode_f0(b), b)
+    assert len(na) > 10
+    assert [n[:3] for n in na] == [n[:3] for n in nb]
+    np.testing.assert_allclose([n[3] for n in na], [n[3] for n in nb], atol=1e-4)
 
 
 def _forward_ref(h, layers):

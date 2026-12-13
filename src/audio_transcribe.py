@@ -19,6 +19,8 @@ default); this module is its `--method mono` / `--legacy` path. The
 tempo now comes from transcribe_poly's beat tracker.
 """
 
+from typing import Optional
+
 import numpy as np
 
 from audio_io import load_audio
@@ -38,9 +40,12 @@ class TranscribeError(Exception):
     pass
 
 
-def _detect_pitch_autocorrelation(frame: np.ndarray, sample_rate: int):
+def _detect_pitch_autocorrelation(frame: np.ndarray, sample_rate: int, min_hz: Optional[float] = None,
+                                  octave_ratio: float = 0.9):
     """Autocorrelation-based F0 estimate for one frame, or None if the
-    frame doesn't look periodic enough to trust (silence/noise)."""
+    frame doesn't look periodic enough to trust (silence/noise). min_hz:
+    lowest F0 searched (default MIN_FREQ_HZ). octave_ratio: the shortest
+    lag at least this share of the best one wins."""
     frame = frame - frame.mean()
     energy = (frame ** 2).sum()
     if energy < 1e-8:
@@ -51,7 +56,7 @@ def _detect_pitch_autocorrelation(frame: np.ndarray, sample_rate: int):
     corr /= corr[0] + 1e-12
 
     min_lag = max(1, int(sample_rate / MAX_FREQ_HZ))
-    max_lag = min(int(sample_rate / MIN_FREQ_HZ), len(corr) - 2)
+    max_lag = min(int(sample_rate / (min_hz or MIN_FREQ_HZ)), len(corr) - 2)
     if max_lag <= min_lag:
         return None
 
@@ -68,7 +73,7 @@ def _detect_pitch_autocorrelation(frame: np.ndarray, sample_rate: int):
         return None
     # the shortest lag that is nearly as strong as the best one: multiples
     # of the true period correlate almost as well (octave-down errors)
-    lag = int(peaks[np.argmax(corr[peaks] >= 0.9 * best_val)])
+    lag = int(peaks[np.argmax(corr[peaks] >= octave_ratio * best_val)])
     a, b, c = corr[lag - 1], corr[lag], corr[lag + 1]
     den = a - 2 * b + c
     frac = 0.5 * (a - c) / den if den != 0 else 0.0  # parabolic interpolation
@@ -141,7 +146,8 @@ def _estimate_tempo(segment_lengths_sec, default_bpm=100.0):
     return round(bpm / 5.0) * 5.0
 
 
-def _segment_pitch(chunk: np.ndarray, sample_rate: int, peak: float):
+def _segment_pitch(chunk: np.ndarray, sample_rate: int, peak: float, min_hz: Optional[float] = None,
+                   octave_ratio: float = 0.9):
     """(median F0 in Hz or None for a rest/unpitched segment, rms)."""
     rms = float(np.sqrt((chunk ** 2).mean())) if len(chunk) else 0.0
     if rms < peak * 0.03:  # effectively silent -> rest
@@ -154,7 +160,7 @@ def _segment_pitch(chunk: np.ndarray, sample_rate: int, peak: float):
     probe_points = np.linspace(0, max(0, len(chunk) - frame_size), num=3, dtype=int)
     freqs = []
     for p in probe_points:
-        f = _detect_pitch_autocorrelation(chunk[p:p + frame_size], sample_rate)
+        f = _detect_pitch_autocorrelation(chunk[p:p + frame_size], sample_rate, min_hz, octave_ratio)
         if f is not None:
             freqs.append(f)
     return (float(np.median(freqs)) if freqs else None), rms
@@ -176,10 +182,12 @@ def _track_tempo(samples: np.ndarray, sample_rate: int):
     return float(round(bpm))
 
 
-def transcribe_to_events(path: str, tempo_bpm: float = None, waveform: str = "sine"):
+def transcribe_to_events(path: str, tempo_bpm: Optional[float] = None, waveform: str = "sine"):
     """Core transcription. Returns (tempo_bpm, [(pitch_name_or_None, duration_beats, velocity), ...]).
     pitch_name is None for a rest."""
     samples, sample_rate = load_audio(path)
+    if sample_rate is None:
+        raise TranscribeError(f"could not read a sample rate from {path!r}")
     if len(samples) < sample_rate // 10:
         raise TranscribeError("audio is too short to transcribe (need at least ~0.1s)")
 
@@ -254,7 +262,7 @@ def _format_beats(beats: float) -> str:
     return f"{beats:g}"
 
 
-def transcribe_to_tune(path: str, tempo_bpm: float = None, waveform: str = "sine") -> str:
+def transcribe_to_tune(path: str, tempo_bpm: Optional[float] = None, waveform: str = "sine") -> str:
     """Full pipeline: audio file -> Tune DSL source text."""
     resolved_tempo, events = transcribe_to_events(path, tempo_bpm=tempo_bpm, waveform=waveform)
     return events_to_tune_source(resolved_tempo, events, waveform=waveform)

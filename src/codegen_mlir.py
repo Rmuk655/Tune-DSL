@@ -47,6 +47,7 @@ import subprocess
 import tempfile
 import os
 import shutil
+from typing import TypedDict
 
 from semantic import SemanticResult, has_pitch_mod, bend_segments
 from codegen import (backend_events, event_sample_range, event_amplitude,
@@ -556,38 +557,62 @@ func.func @kit_finish(%v: memref<?xf64>, %n: index, %m: index, %step: f64) {
   return
 }
 
-// in-place iterative radix-2 complex FFT (forward, e^{-2 pi i k n / N}),
-// n a power of two; twr/twi hold cos/-sin of 2 pi k / n for k < n/2
-func.func @fft(%re: memref<?xf64>, %im: memref<?xf64>, %n: index, %log2n: index,
-               %twr: memref<?xf64>, %twi: memref<?xf64>) {
+// In-place radix-2 FFTs, the same algorithm and operation order as the C++
+// backend (fft_dif / ifft_dit) and reference._fft_dif / _ifft_dit, so the
+// three give bit-identical doubles. n is a power of two; twr/twi hold cos and
+// -sin of (2 pi k) / n for k < n/2. @fft_dif is the forward transform
+// (e^{-2 pi i k t / n}) by decimation in frequency: natural order in,
+// bit-reversed order out. @ifft_dit is the unscaled inverse by decimation in
+// time with conjugate twiddles: bit-reversed order in, natural order out.
+func.func @fft_dif(%re: memref<?xf64>, %im: memref<?xf64>, %n: index, %log2n: index,
+                   %twr: memref<?xf64>, %twi: memref<?xf64>) {
   %c0 = arith.constant 0 : index
   %c1 = arith.constant 1 : index
-  scf.for %i = %c0 to %n step %c1 {
-    %rev:2 = scf.for %b = %c0 to %log2n step %c1 iter_args(%r = %c0, %x = %i) -> (index, index) {
-      %r_sh = arith.shli %r, %c1 : index
-      %bit = arith.andi %x, %c1 : index
-      %r2 = arith.ori %r_sh, %bit : index
-      %x2 = arith.shrui %x, %c1 : index
-      scf.yield %r2, %x2 : index, index
-    }
-    %do_swap = arith.cmpi ult, %i, %rev#0 : index
-    scf.if %do_swap {
-      %ar = memref.load %re[%i] : memref<?xf64>
-      %ai = memref.load %im[%i] : memref<?xf64>
-      %br = memref.load %re[%rev#0] : memref<?xf64>
-      %bi = memref.load %im[%rev#0] : memref<?xf64>
-      memref.store %br, %re[%i] : memref<?xf64>
-      memref.store %bi, %im[%i] : memref<?xf64>
-      memref.store %ar, %re[%rev#0] : memref<?xf64>
-      memref.store %ai, %im[%rev#0] : memref<?xf64>
+  scf.for %s = %c0 to %log2n step %c1 {
+    %span = arith.shrui %n, %s : index
+    %half = arith.shrui %span, %c1 : index
+    %tstep = arith.shli %c1, %s : index
+    scf.for %k = %c0 to %n step %span {
+      scf.for %j = %c0 to %half step %c1 {
+        %ti = arith.muli %j, %tstep : index
+        %wr = memref.load %twr[%ti] : memref<?xf64>
+        %wi = memref.load %twi[%ti] : memref<?xf64>
+        %p = arith.addi %k, %j : index
+        %q = arith.addi %p, %half : index
+        %ur = memref.load %re[%p] : memref<?xf64>
+        %ui = memref.load %im[%p] : memref<?xf64>
+        %vr = memref.load %re[%q] : memref<?xf64>
+        %vi = memref.load %im[%q] : memref<?xf64>
+        %sr = arith.addf %ur, %vr : f64
+        %si = arith.addf %ui, %vi : f64
+        %dr = arith.subf %ur, %vr : f64
+        %di = arith.subf %ui, %vi : f64
+        %t1 = arith.mulf %dr, %wr : f64
+        %t2 = arith.mulf %di, %wi : f64
+        %qr = arith.subf %t1, %t2 : f64
+        %t3 = arith.mulf %dr, %wi : f64
+        %t4 = arith.mulf %di, %wr : f64
+        %qi = arith.addf %t3, %t4 : f64
+        memref.store %sr, %re[%p] : memref<?xf64>
+        memref.store %si, %im[%p] : memref<?xf64>
+        memref.store %qr, %re[%q] : memref<?xf64>
+        memref.store %qi, %im[%q] : memref<?xf64>
+      }
     }
   }
+  return
+}
+
+func.func @ifft_dit(%re: memref<?xf64>, %im: memref<?xf64>, %n: index, %log2n: index,
+                    %twr: memref<?xf64>, %twi: memref<?xf64>) {
+  %c0 = arith.constant 0 : index
+  %c1 = arith.constant 1 : index
   %stages = arith.addi %log2n, %c1 : index
   scf.for %s = %c1 to %stages step %c1 {
-    %m = arith.shli %c1, %s : index
-    %half = arith.shrui %m, %c1 : index
+    %span = arith.shli %c1, %s : index
+    %half = arith.shrui %span, %c1 : index
     %tstep = arith.shrui %n, %s : index
-    scf.for %k = %c0 to %n step %m {
+    scf.for %k = %c0 to %n step %span {
       scf.for %j = %c0 to %half step %c1 {
         %ti = arith.muli %j, %tstep : index
         %wr = memref.load %twr[%ti] : memref<?xf64>
@@ -600,10 +625,10 @@ func.func @fft(%re: memref<?xf64>, %im: memref<?xf64>, %n: index, %log2n: index,
         %xi = memref.load %im[%q] : memref<?xf64>
         %t1 = arith.mulf %xr, %wr : f64
         %t2 = arith.mulf %xi, %wi : f64
-        %vr = arith.subf %t1, %t2 : f64
-        %t3 = arith.mulf %xr, %wi : f64
-        %t4 = arith.mulf %xi, %wr : f64
-        %vi = arith.addf %t3, %t4 : f64
+        %vr = arith.addf %t1, %t2 : f64
+        %t3 = arith.mulf %xi, %wr : f64
+        %t4 = arith.mulf %xr, %wi : f64
+        %vi = arith.subf %t3, %t4 : f64
         %or = arith.addf %ur, %vr : f64
         %oi = arith.addf %ui, %vi : f64
         %qr = arith.subf %ur, %vr : f64
@@ -621,23 +646,24 @@ func.func @fft(%re: memref<?xf64>, %im: memref<?xf64>, %n: index, %log2n: index,
 // Convolution reverb (reference.apply_reverb): buf[0, n_in) is the dry
 // signal; on return buf[0, n_in + n_ir) holds (1-mix)*dry + mix*(dry * IR).
 // The IR is hash noise (seed 0x5EED) under a -60 dB/decay_sec envelope,
-// scaled to unit energy. Signal and IR share one complex FFT (signal in
-// the real part, IR in the imaginary part), the spectra are split and
-// multiplied, and the inverse comes from a second forward FFT of the
-// conjugate. buf must hold at least n_in + n_ir values.
+// scaled to unit energy. Signal and IR get one forward FFT each, the
+// spectra are multiplied in bit-reversed order and @ifft_dit inverts:
+// every step as in the C++ fx_reverb and reference.apply_reverb.
+// buf must hold at least n_in + n_ir values.
 func.func @apply_reverb(%buf: memref<?xf64>, %n_in: index, %n_ir: index,
                         %decay: f64, %mix: f64, %nfft: index, %log2n: index) {
   %c0 = arith.constant 0 : index
   %c1 = arith.constant 1 : index
   %zero = arith.constant 0.0 : f64
   %one = arith.constant 1.0 : f64
-  %half_f = arith.constant 0.5 : f64
   %sr = arith.constant 44100.0 : f64
   %k60 = arith.constant -6.907755278982137 : f64
   %two_pi = arith.constant 6.283185307179586 : f64
   %seed = arith.constant 24301 : i64
   %re = memref.alloc(%nfft) : memref<?xf64>
   %im = memref.alloc(%nfft) : memref<?xf64>
+  %hre = memref.alloc(%nfft) : memref<?xf64>
+  %him = memref.alloc(%nfft) : memref<?xf64>
   %nhalf = arith.shrui %nfft, %c1 : index
   %twr = memref.alloc(%nhalf) : memref<?xf64>
   %twi = memref.alloc(%nhalf) : memref<?xf64>
@@ -650,6 +676,8 @@ func.func @apply_reverb(%buf: memref<?xf64>, %n_in: index, %n_ir: index,
       scf.yield %zero : f64
     }
     memref.store %x, %re[%i] : memref<?xf64>
+    memref.store %zero, %im[%i] : memref<?xf64>
+    memref.store %zero, %him[%i] : memref<?xf64>
     %in_ir = arith.cmpi ult, %i, %n_ir : index
     %h = scf.if %in_ir -> f64 {
       %i64 = arith.index_cast %i : index to i64
@@ -665,16 +693,16 @@ func.func @apply_reverb(%buf: memref<?xf64>, %n_in: index, %n_ir: index,
     } else {
       scf.yield %zero : f64
     }
-    memref.store %h, %im[%i] : memref<?xf64>
+    memref.store %h, %hre[%i] : memref<?xf64>
     %sq = arith.mulf %h, %h : f64
     %acc2 = arith.addf %acc, %sq : f64
     scf.yield %acc2 : f64
   }
   %norm = math.sqrt %energy : f64
   scf.for %i = %c0 to %n_ir step %c1 {
-    %h = memref.load %im[%i] : memref<?xf64>
+    %h = memref.load %hre[%i] : memref<?xf64>
     %hn = arith.divf %h, %norm : f64
-    memref.store %hn, %im[%i] : memref<?xf64>
+    memref.store %hn, %hre[%i] : memref<?xf64>
   }
   %nfft_i64 = arith.index_cast %nfft : index to i64
   %nfft_f = arith.sitofp %nfft_i64 : i64 to f64
@@ -689,41 +717,26 @@ func.func @apply_reverb(%buf: memref<?xf64>, %n_in: index, %n_ir: index,
     memref.store %cv, %twr[%k] : memref<?xf64>
     memref.store %nsv, %twi[%k] : memref<?xf64>
   }
-  func.call @fft(%re, %im, %nfft, %log2n, %twr, %twi)
+  func.call @fft_dif(%re, %im, %nfft, %log2n, %twr, %twi)
       : (memref<?xf64>, memref<?xf64>, index, index, memref<?xf64>, memref<?xf64>) -> ()
-  // Z = X + iH; X[k] = (Z[k] + conj Z[-k])/2, H[k] = (Z[k] - conj Z[-k])/(2i).
-  // Store conj(Y) for Y = X*H; Y is Hermitian, so each pair (k, -k) is
-  // read once and written once.
-  %nhalf_p1 = arith.addi %nhalf, %c1 : index
-  scf.for %k = %c0 to %nhalf_p1 step %c1 {
-    %mk = arith.subi %nfft, %k : index
-    %is0 = arith.cmpi eq, %k, %c0 : index
-    %m = arith.select %is0, %c0, %mk : index
+  func.call @fft_dif(%hre, %him, %nfft, %log2n, %twr, %twi)
+      : (memref<?xf64>, memref<?xf64>, index, index, memref<?xf64>, memref<?xf64>) -> ()
+  // Y = X * H, both in bit-reversed order
+  scf.for %k = %c0 to %nfft step %c1 {
     %a = memref.load %re[%k] : memref<?xf64>
     %b = memref.load %im[%k] : memref<?xf64>
-    %c = memref.load %re[%m] : memref<?xf64>
-    %d = memref.load %im[%m] : memref<?xf64>
-    %s_ac = arith.addf %a, %c : f64
-    %xr = arith.mulf %s_ac, %half_f : f64
-    %s_bd = arith.subf %b, %d : f64
-    %xi = arith.mulf %s_bd, %half_f : f64
-    %p_bd = arith.addf %b, %d : f64
-    %hr = arith.mulf %p_bd, %half_f : f64
-    %d_ca = arith.subf %c, %a : f64
-    %hi = arith.mulf %d_ca, %half_f : f64
-    %y1 = arith.mulf %xr, %hr : f64
-    %y2 = arith.mulf %xi, %hi : f64
+    %c = memref.load %hre[%k] : memref<?xf64>
+    %d = memref.load %him[%k] : memref<?xf64>
+    %y1 = arith.mulf %a, %c : f64
+    %y2 = arith.mulf %b, %d : f64
     %yr = arith.subf %y1, %y2 : f64
-    %y3 = arith.mulf %xr, %hi : f64
-    %y4 = arith.mulf %xi, %hr : f64
+    %y3 = arith.mulf %a, %d : f64
+    %y4 = arith.mulf %b, %c : f64
     %yi = arith.addf %y3, %y4 : f64
-    %nyi = arith.negf %yi : f64
-    memref.store %yr, %re[%m] : memref<?xf64>
-    memref.store %yi, %im[%m] : memref<?xf64>
     memref.store %yr, %re[%k] : memref<?xf64>
-    memref.store %nyi, %im[%k] : memref<?xf64>
+    memref.store %yi, %im[%k] : memref<?xf64>
   }
-  func.call @fft(%re, %im, %nfft, %log2n, %twr, %twi)
+  func.call @ifft_dit(%re, %im, %nfft, %log2n, %twr, %twi)
       : (memref<?xf64>, memref<?xf64>, index, index, memref<?xf64>, memref<?xf64>) -> ()
   %out_n = arith.addi %n_in, %n_ir : index
   %dry_w = arith.subf %one, %mix : f64
@@ -744,6 +757,8 @@ func.func @apply_reverb(%buf: memref<?xf64>, %n_in: index, %n_ir: index,
   }
   memref.dealloc %re : memref<?xf64>
   memref.dealloc %im : memref<?xf64>
+  memref.dealloc %hre : memref<?xf64>
+  memref.dealloc %him : memref<?xf64>
   memref.dealloc %twr : memref<?xf64>
   memref.dealloc %twi : memref<?xf64>
   return
@@ -1636,6 +1651,7 @@ def _kit_function(name, sample_rate, tune=None, fname=None):
     sweep = {"kick": (150.0, 50.0, 0.05), "lowtom": (110.0, 80.0, 0.08),
              "midtom": (150.0, 110.0, 0.08), "hitom": (200.0, 150.0, 0.08)}.get(name)
     squares = name in ("crash", "ride")
+    partials, glide, noise = (), None, None
     if recipe is not None:
         _, partials, glide, noise = recipe
         if noise is not None:
@@ -2230,6 +2246,8 @@ def _multiband_calls(body, chans, n, mb, sample_rate):
             for a, buf in zip(acc, bands):
                 body.emit(f"func.call @mix_into({a}, {buf}, {n}, {body.f64(1.0)}) : {msig}")
                 body.emit(f"memref.dealloc {buf} : memref<?xf64>")
+    if acc is None:                   # no bands: the channels stay as they are
+        return
     for c, a in zip(chans, acc):
         body.emit(f"func.call @copy_buf({c}, {a}, {n}) : {csig}")
         body.emit(f"memref.dealloc {a} : memref<?xf64>")
@@ -2254,8 +2272,24 @@ func.func @run_program(%left: memref<?xf64>, %right: memref<?xf64>) {{
 """
 
 
-def _generate(result, sample_rate):
-    """dict(text, total_samples, delay_effects, channels, stems)."""
+class _Generated(TypedDict, total=False):
+    """What _generate returns: the module text and what the C driver needs."""
+    text: str
+    total_samples: int
+    delay_effects: list
+    channels: int
+    stems: bool
+    master: bool
+
+
+def _generate(result, sample_rate) -> _Generated:
+    """dict(text, total_samples, delay_effects, channels, stems[, master])."""
+    if not backend_events(result):
+        # reference.render_tracks returns an empty buffer (mono, or (0, 2)
+        # stereo) before any effect, bus or master stage runs
+        text, _, _ = _generate_legacy(result, sample_rate, empty=True)
+        return dict(text=_with_mod_library(text), total_samples=0, delay_effects=[],
+                    channels=2 if result.stereo else 1, stems=False)
     if _needs_stems(result):
         text, n, channels = _generate_stems(result, sample_rate)
         text = _with_mod_library(text)
@@ -2277,13 +2311,13 @@ def generate_mlir(result: SemanticResult, sample_rate: int = SAMPLE_RATE):
     return g["text"], g["total_samples"], g["delay_effects"]
 
 
-def _generate_legacy(result: SemanticResult, sample_rate: int = SAMPLE_RATE):
+def _generate_legacy(result: SemanticResult, sample_rate: int = SAMPLE_RATE, empty=False):
     """Single shared mono buffer (reference.render_tracks' legacy path,
     no kit, no per-instrument effects, no reverb): @run_program(%buf,
     %total) synthesizes every event and runs the in-place master effects;
     delays run in the C driver."""
     all_events = backend_events(result)
-    total_samples = total_sample_count(result, all_events, sample_rate)
+    total_samples = 0 if empty else total_sample_count(result, all_events, sample_rate)
 
     body = _Body("c")
     calls = 0
@@ -2300,21 +2334,25 @@ def _generate_legacy(result: SemanticResult, sample_rate: int = SAMPLE_RATE):
 
     # delay needs a resized buffer (a host-side/C concern, same as the
     # C++ backend's std::vector resize), so it's handled by the C driver,
-    # not called from @run_program. Everything else modifies in place.
-    inplace_effect_lines = []
+    # not called from @run_program. Everything else modifies in place. The
+    # effects run in program order: the in-place effects before the first
+    # delay run at the end of @run_program, those after delay k in
+    # @post_delay_k, which the driver calls right after that delay.
+    segments = [[]]          # in-place effect lines, one list per delay gap
     delay_effects = []
-    for name, args in (result.effects or []):
+    eid = 0
+    for name, args in ([] if empty else (result.effects or [])):
         if name == "delay":
             delay_effects.append(args)
+            segments.append([])
             continue
-        eid = len(inplace_effect_lines)
         if name in ("lowpass", "highpass", "distortion"):
-            inplace_effect_lines.append(
+            segments[-1].append(
                 f"  %ec{eid} = arith.constant {_f64(args[0])} : f64\n"
                 f"  func.call @apply_{name}(%buf, %total, %ec{eid}) : (memref<?xf64>, index, f64) -> ()\n"
             )
         elif name == "tremolo":
-            inplace_effect_lines.append(
+            segments[-1].append(
                 f"  %ec{eid}a = arith.constant {_f64(args[0])} : f64\n"
                 f"  %ec{eid}b = arith.constant {_f64(args[1])} : f64\n"
                 f"  func.call @apply_tremolo(%buf, %total, %ec{eid}a, %ec{eid}b) "
@@ -2322,7 +2360,12 @@ def _generate_legacy(result: SemanticResult, sample_rate: int = SAMPLE_RATE):
             )
         else:
             raise MlirBackendError(f"unknown effect {name!r}")
-    effect_calls = "".join(inplace_effect_lines)
+        eid += 1
+    effect_calls = "".join(segments[0])
+    post_delay = "".join(
+        f"func.func @post_delay_{k}(%buf: memref<?xf64>, %total: index) {{\n"
+        f"{''.join(seg)}  return\n}}\n"
+        for k, seg in enumerate(segments[1:]))
 
     mlir_text = f"""// Auto-generated by Tune DSL codegen_mlir.py -- standard MLIR dialects
 // only (func, arith, scf, memref, math, index). No custom Tune dialect.
@@ -2332,7 +2375,7 @@ def _generate_legacy(result: SemanticResult, sample_rate: int = SAMPLE_RATE):
 func.func @run_program(%buf: memref<?xf64>, %total: index) {{
 {synth_calls}{effect_calls}  return
 }}
-"""
+{post_delay}"""
     return mlir_text, total_samples, delay_effects
 
 
@@ -2359,11 +2402,12 @@ static void write_wav(const char* path, const int16_t* pcm, size_t frames,
 """
 
 
-def _legacy_driver(total_samples, delay_effects, sample_rate):
+def _legacy_driver(total_samples, delay_effects, sample_rate, channels=1):
+    """channels: 2 only for the empty stereo program (0 frames)."""
     delay_code = ""
     if delay_effects:
         steps = []
-        for delay_sec, feedback in delay_effects:
+        for k, (delay_sec, feedback) in enumerate(delay_effects):
             delay_samples = int(round(delay_sec * sample_rate))
             tail = delay_samples * 4
             steps.append(f"""
@@ -2376,8 +2420,14 @@ def _legacy_driver(total_samples, delay_effects, sample_rate):
         free(buf);
         buf = out_buf;
         n = out_n;
+        post_delay_{k}(buf, buf, 0, n, 1, n);
     }}""")
         delay_code = "".join(steps)
+    # @post_delay_k: the in-place effects that follow delay k (see _generate_legacy)
+    post_decls = "".join(
+        f"extern void post_delay_{k}(double* allocated, double* aligned, int64_t offset,\n"
+        f"                           int64_t size0, int64_t stride0, int64_t total_as_index);\n"
+        for k in range(len(delay_effects)))
 
     return f"""
 #include <stdio.h>
@@ -2390,7 +2440,7 @@ extern void run_program(double* allocated, double* aligned, int64_t offset,
 extern void apply_delay(double* ia, double* ial, int64_t ioff, int64_t isz, int64_t ist,
                          double* oa, double* oal, int64_t ooff, int64_t osz, int64_t ost,
                          int64_t in_n, int64_t out_n, int64_t delay_samples, double feedback);
-{_WAV_WRITER_C}
+{post_decls}{_WAV_WRITER_C}
 int main(int argc, char** argv) {{
     const char* out_path = argc > 1 ? argv[1] : "output.wav";
     int64_t n = {total_samples};
@@ -2399,22 +2449,24 @@ int main(int argc, char** argv) {{
     run_program(buf, buf, 0, n, 1, n);
 {delay_code}
 
+    // normalize and quantize exactly as reference._normalize + write_wav:
+    // x / peak * 0.95 in double, cast to float32, clip, * 32767 in
+    // float32, truncate toward zero (numpy astype(int16)).
     double peak = 0.0;
     for (int64_t i = 0; i < n; i++) {{ double a = fabs(buf[i]); if (a > peak) peak = a; }}
-    if (peak > 1e-9) {{
-        double scale = 0.95 / peak;
-        for (int64_t i = 0; i < n; i++) buf[i] *= scale;
-    }}
 
-    int16_t* pcm = (int16_t*)malloc(n * sizeof(int16_t));
+    int16_t* pcm = (int16_t*)malloc((n + 1) * sizeof(int16_t));
     for (int64_t i = 0; i < n; i++) {{
-        double v = buf[i];
-        if (v > 1.0) v = 1.0;
-        if (v < -1.0) v = -1.0;
-        pcm[i] = (int16_t)lround(v * 32767.0);
+        double x = buf[i];
+        if (peak > 1e-9) x = x / peak * 0.95;
+        float v = (float)x;
+        if (v > 1.0f) v = 1.0f;
+        if (v < -1.0f) v = -1.0f;
+        float s = v * 32767.0f;
+        pcm[i] = (int16_t)(int32_t)s;
     }}
 
-    write_wav(out_path, pcm, n, 1, {sample_rate});
+    write_wav(out_path, pcm, n, {channels}, {sample_rate});
     printf("wrote %s (%lld samples, %.2f sec) [MLIR backend]\\n", out_path, (long long)n, (double)n / {sample_rate});
     free(buf); free(pcm);
     return 0;
@@ -2527,7 +2579,8 @@ def compile_and_run_mlir(result: SemanticResult, out_wav_path: str, sample_rate:
             driver_c = _stems_driver(g["total_samples"], g["channels"], sample_rate,
                                      g.get("master", False))
         else:
-            driver_c = _legacy_driver(g["total_samples"], g["delay_effects"], sample_rate)
+            driver_c = _legacy_driver(g["total_samples"], g["delay_effects"], sample_rate,
+                                      g["channels"])
         with open(driver_path, "w") as f:
             f.write(driver_c)
 

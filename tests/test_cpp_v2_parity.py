@@ -4,9 +4,7 @@ global reverb. The bundled example programs are checked in test_codegen.py.
 
 Each program is compiled with the CLI's g++ flags, run, and its 16-bit WAV
 compared sample by sample with reference.render_program + write_wav.
-Tolerance: TOL_LSB = 1 int16 step per sample (the renderer matches the
-reference bit for bit on this machine; one step leaves room for a
-libm/libmvec that rounds sin/exp differently)."""
+Tolerance: TOL_LSB = 0 (the renderer matches the reference bit for bit)."""
 import sys, os
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
@@ -27,7 +25,7 @@ GXX = shutil.which("g++")
 requires_gxx = pytest.mark.skipif(GXX is None, reason="g++ not available on this machine")
 CXXFLAGS = ["-O3", "-march=native", "-ffast-math", "-flto", "-funroll-loops"]  # as tune.py
 
-TOL_LSB = 1
+TOL_LSB = 0
 
 
 def read_wav(path):

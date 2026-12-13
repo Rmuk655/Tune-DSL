@@ -27,16 +27,14 @@ def test_cli_missing_file_errors_cleanly():
     assert "no such file" in result.stderr
 
 
-def test_cli_syntax_error_reported():
-    bad = os.path.join(ROOT, "tests", "_tmp_bad.tune")
-    with open(bad, "w") as f:
-        f.write("tempo 120 instrument lead = sine\n")
-    try:
-        result = run_cli(bad)
-        assert result.returncode != 0
-        assert "error" in result.stderr.lower()
-    finally:
-        os.remove(bad)
+def test_cli_syntax_error_reported(tmp_path):
+    # tmp_path, not a fixed file under tests/: two runs at once would delete
+    # each other's file.
+    bad = tmp_path / "bad.tune"
+    bad.write_text("tempo 120 instrument lead = sine\n")
+    result = run_cli(str(bad))
+    assert result.returncode != 0
+    assert "error" in result.stderr.lower()
 
 
 def test_cli_default_output_name(tmp_path):

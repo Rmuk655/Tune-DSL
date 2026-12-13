@@ -290,6 +290,8 @@ def estimate_tempo(env: np.ndarray, fps: float = ONSET_FPS) -> float:
     double = [b for _, b in ranked if abs(b / (2.0 * best) - 1.0) < 0.04]
     if double and _midpoint_ratio(env, best, fps) >= 0.8:
         best = double[0]
+    elif TEMPO_HALF_CHECK:
+        best = _half_time(env, best, fps)
     if TEMPO_TRACK_CHECK:
         best = _trackable_tempo(env, best, ranked, fps)
     return float(_refine_tempo(ac, best, fps)) if TEMPO_REFINE else float(best)
@@ -300,6 +302,72 @@ TEMPO_TRACK_CHECK = True
 TRACK_BAD = 0.25          # share of off-period beats that marks a tempo the tracker cannot hold
 TRACK_GOOD = 0.05         # share an alternative must stay under to replace it
 TRACK_MIN_SCORE = 0.3     # an alternative needs this share of the winner's score
+TEMPO_HALF_CHECK = True
+HALF_FLAT = 0.2           # midpoint ratio under which a pulse has no subdivision at all
+HALF_SUBDIV = 0.3         # midpoint ratio the half-speed pulse needs (its off-beats are played)
+HALF_MIN_BPM = TEMPO_MIN_BPM * 0.97   # frame rounding puts a 60 bpm half at 59.9
+HALF_GAP_CHECK = True     # halve only when some weak beats are left empty (_beat_gaps)
+HALF_GAP = 0.25           # share of empty weak beats over empty strong beats that halving needs
+HALF_GAP_LEVEL = 0.2      # a beat is empty under this share of the strong beats' median peak
+
+
+def _half_time(env, best, fps=ONSET_FPS):
+    """Halve a tempo whose pulse is never subdivided while the half-speed
+    pulse is. The 110 bpm prior reads a slow piece of eighths and quarters
+    (60 bpm) as quarters and halves at 120: both readings fit the onsets,
+    and the prior prefers 120. The two differ in the metre: at 120 nothing
+    falls between the beats (midpoint ratio about 0) and every other beat
+    is weaker; at 60 the beats are always played and the off-beats often
+    (midpoint ratio 0.3-0.8, under the 0.8 of the half-time check). A
+    pulse with no subdivision whose alternate beats are weaker is the
+    subdivision of a slower beat, so the slower tempo wins when it is in
+    range and the tracker holds it. A piece at 128 bpm with the same
+    rhythm has played off-beats at 128 itself, so it is not halved.
+    Weak alternate beats alone do not make a slow beat: a 120 bpm line of
+    quarters accented on 1 and 3 has them too. What marks them as the
+    off-beats of a slower pulse is that some are left out (a quarter note
+    at 60 covers the next 120 beat) while the strong beats are always
+    played; with every weak beat played the tempo stays (HALF_GAP_CHECK)."""
+    half = best / 2.0
+    if half < HALF_MIN_BPM:
+        return best
+    if _midpoint_ratio(env, best, fps) >= HALF_FLAT:
+        return best
+    if HALF_GAP_CHECK:
+        strong_gap, weak_gap = _beat_gaps(env, best, fps)
+        if weak_gap - strong_gap < HALF_GAP:
+            return best
+    r = _midpoint_ratio(env, half, fps)
+    if not HALF_SUBDIV <= r < 0.8:
+        return best
+    if _off_period_share(env, half, fps) >= TRACK_GOOD:
+        return best
+    return half
+
+
+def _beat_gaps(env, bpm, fps=ONSET_FPS):
+    """(strong, weak): share of empty beats among the tracked beats of
+    each alternate class, the strong class being the louder one. A beat
+    is empty when its onset peak is under HALF_GAP_LEVEL of the strong
+    beats' median; empty beats before the first and after the last
+    played one (lead-in, release tail) are not counted."""
+    beats = track_beats(env, bpm, fps)
+    if len(beats) < 8:
+        return 0.0, 0.0
+    pk = np.array([env[max(0, f - 2):f + 3].max() for f in beats])
+    a, b = pk[0::2], pk[1::2]
+    ref = float(np.median(a if a.mean() >= b.mean() else b))
+    played = np.flatnonzero(pk >= HALF_GAP_LEVEL * ref)
+    if ref <= 0 or len(played) < 8:
+        return 0.0, 0.0
+    first, last = played[0], played[-1]
+    idx = np.arange(first, last + 1)
+    empty = pk[idx] < HALF_GAP_LEVEL * ref
+    even = empty[(idx % 2) == 0]
+    odd = empty[(idx % 2) == 1]
+    if a.mean() < b.mean():
+        even, odd = odd, even
+    return float(np.mean(even)) if len(even) else 0.0, float(np.mean(odd)) if len(odd) else 0.0
 
 
 def _off_period_share(env, bpm, fps=ONSET_FPS):
@@ -406,7 +474,7 @@ BEAT_TIGHTNESS = 100.0    # DP tracker penalty on beat-interval changes
 
 
 def track_beats(env: np.ndarray, bpm: float, fps: float = ONSET_FPS,
-                tightness: float = None) -> np.ndarray:
+                tightness: Optional[float] = None) -> np.ndarray:
     """Ellis (2007) dynamic-programming beat tracker; returns beat frames."""
     if tightness is None:
         tightness = BEAT_TIGHTNESS
@@ -524,7 +592,10 @@ def _basic_pitch_posteriors(y22):
     """Run nmp.onnx over overlapping 2 s windows (basic_pitch.inference.
     run_inference); returns (frames, onsets), each (n_frames, 88)."""
     import onnxruntime as ort
-    sess = ort.InferenceSession(_basic_pitch_model_path(), providers=["CPUExecutionProvider"])
+    model = _basic_pitch_model_path()
+    if model is None:
+        raise TranscribeError("the basic-pitch model (nmp.onnx) is not installed")
+    sess = ort.InferenceSession(model, providers=["CPUExecutionProvider"])
     overlap = _BP_OLAP_FRAMES * _BP_HOP
     hop = _BP_WIN - overlap
     audio = np.concatenate([np.zeros(overlap // 2, np.float32), y22.astype(np.float32)])
@@ -749,6 +820,15 @@ def cqt_salience(y, sr):
     return sal, semi, ANALYSIS_SR / _CQT_HOP
 
 
+CQT_MAX_MIDI = 96         # no cqt note above C7 (0: no cap)
+CQT_GHOSTS = (12, 19, 24, 28, 31)   # harmonic intervals the ghost filter checks
+CQT_HIGH_GHOSTS = (34, 36)  # 7th and 8th harmonics: a ghost only under CQT_HIGH_RATIO
+CQT_HIGH_RATIO = 3.0
+CQT_OWN_MIN = 0.3         # a note's own-pitch energy over its harmonic sum (rejects sub-harmonics)
+CQT_OWN_LOW = 0.2         # ... or this much with a 3rd harmonic (0: off)
+CQT_ODD_RATIO = 0.3       # for that, each of the two partials at least this share of the other
+
+
 def detect_cqt(y, sr) -> List[RawNote]:
     sal, semi, fps = cqt_salience(y, sr)
     if sal.size == 0 or sal.max() <= 0:
@@ -765,10 +845,28 @@ def detect_cqt(y, sr) -> List[RawNote]:
     # a real note has energy at its own fundamental: this rejects the
     # sub-harmonic ghosts that harmonic summation creates below a note
     own = semi / np.maximum(sal, 1e-12)
+    # a weak fundamental (guitar, under its 2nd harmonic) still passes from
+    # CQT_OWN_LOW when its 2nd and 3rd harmonics (12 and 19 semitones up)
+    # are both there at comparable levels: the sub-harmonic ghost of a
+    # note 12 up has nothing 19 up, and the ghost of a note 19 up (its
+    # 3rd harmonic) nothing 12 up, as those are no partials of the real note
+    third = np.zeros_like(semi)
+    third[:, :-19] = semi[:, 19:]
+    octave = np.zeros_like(semi)
+    octave[:, :-12] = semi[:, 12:]
+    odd = ((third >= CQT_ODD_RATIO * np.maximum(octave, 1e-12))
+           & (octave >= CQT_ODD_RATIO * np.maximum(third, 1e-12)))
+    # ... and it is a peak across pitch: a low note's spread into the
+    # semitone beside it has a weak own share too
+    odd[:, 1:] &= semi[:, 1:] >= semi[:, :-1]
+    odd[:, :-1] &= semi[:, :-1] >= semi[:, 1:]
 
     def gate(scale):
+        own_ok = own >= scale * CQT_OWN_MIN
+        if CQT_OWN_LOW:
+            own_ok |= (own >= scale * CQT_OWN_LOW) & odd
         return ((s >= scale * 0.012) & (s >= scale * 0.2 * frame_max) & (s >= scale * 2.0 * med)
-                & (own >= scale * 0.3))
+                & own_ok)
     hi = gate(1.0) & locmax
     lo = gate(0.5)
     # per-pitch re-attack strength: log rise of the pitch's own magnitude
@@ -778,7 +876,8 @@ def detect_cqt(y, sr) -> List[RawNote]:
     min_len = max(1, int(np.ceil(0.06 * fps)))
     notes = []
     n = s.shape[0]
-    for m in range(s.shape[1]):
+    top = s.shape[1] if not CQT_MAX_MIDI else min(s.shape[1], CQT_MAX_MIDI - 21 + 1)
+    for m in range(top):
         t = 0
         while t < n:
             if not hi[t, m]:
@@ -804,8 +903,9 @@ def detect_cqt(y, sr) -> List[RawNote]:
     for a in notes:
         ghost = False
         for b in notes:
-            if (a[2] - b[2]) in (12, 19, 24, 28, 31) and b[0] <= a[0] + 1 and b[1] > a[0] \
-                    and b[3] > 2 * a[3]:
+            d = a[2] - b[2]
+            ratio = 2 if d in CQT_GHOSTS else CQT_HIGH_RATIO if d in CQT_HIGH_GHOSTS else 0
+            if ratio and b[0] <= a[0] + 1 and b[1] > a[0] and b[3] > ratio * a[3]:
                 ghost = True
                 break
         if not ghost:
@@ -815,25 +915,314 @@ def detect_cqt(y, sr) -> List[RawNote]:
                   key=lambda r: (r.onset, r.midi))
 
 
-def detect_mono(y, sr) -> List[RawNote]:
+def detect_mono(y, sr, min_hz: Optional[float] = None, bands: bool = False,
+                octave_ratio: float = 0.9, y_alt=None,
+                alt_range: Tuple[float, float] = (0.0, 0.0),
+                pitch_skip: float = 0.0) -> List[RawNote]:
+    """The legacy one-f0 segmenter. min_hz: lowest f0 searched.
+    octave_ratio: autocorrelation share at which a shorter lag (a higher
+    octave) wins over the best one. bands
+    (a full mix, MONO_BANDS): read a bass line and a lead from two
+    bands when both play at once (_mono_bands). y_alt: the same band
+    through a narrower filter; a segment takes its f0 from y_alt instead
+    when that one is inside alt_range (Hz, low and high) and not an
+    octave of the f0 read from y (a chord tone next to the bass pulled
+    the y reading off; _mono_bands). pitch_skip: seconds after a
+    segment's start that the f0 reading skips, when the segment is long
+    enough (a kick on the bass note's attack reads as a low note)."""
+    if bands and MONO_BANDS:
+        two = _mono_bands(y, sr)
+        if two is not None:
+            return two
     from audio_transcribe import _segment_notes, _segment_pitch
     from pitch import freq_to_midi
     peak = float(np.abs(y).max()) or 1.0
-    notes = []
+    peak_alt = (float(np.abs(y_alt).max()) or 1.0) if y_alt is not None else 1.0
+    notes, ghosts = [], {}
     # a segment starts at the first flux frame (2048 samples) that sees the
     # attack, i.e. about half a frame before the attack itself
     lead = 1024
-    for start, end in _segment_notes(y, sr):
+    segs = _segment_notes(y, sr)
+    if MONO_PITCH_SPLIT:
+        segs = [part for start, end in segs
+                for part in _pitch_splits(y, sr, start, end, min_hz, octave_ratio)]
+    skip = int(round(pitch_skip * sr))
+    for start, end in segs:
         chunk = y[start:end]
-        f, rms = _segment_pitch(chunk, sr, peak)
+        ps = start + skip if skip > 0 and end - start - skip >= 2048 else start
+        f, rms = _segment_pitch(chunk[ps - start:], sr, peak, min_hz, octave_ratio)
         if f is None:
             continue
+        if ps > start:
+            rms = float(np.sqrt(np.mean(np.asarray(chunk, dtype=np.float64) ** 2)))
+        if y_alt is not None:
+            f2, _ = _segment_pitch(y_alt[ps:end], sr, peak_alt,
+                                   max(min_hz or 0.0, alt_range[0]) or None, octave_ratio)
+            if f2 is not None and alt_range[0] <= f2 < alt_range[1]:
+                semis = 12.0 * np.log2(f2 / f)
+                if abs(semis - 12.0 * round(semis / 12.0)) > 0.5:
+                    f = f2
         on = min(start + lead, end - 1) if start > 0 else 0
         notes.append(RawNote(on / sr, end / sr, freq_to_midi(f), min(1.0, rms / (peak * 0.5))))
+        if (start > 0 and end - start <= lead and len(notes) > 1
+                and notes[-2].midi == notes[-1].midi):
+            # shorter than the attack lead and at the previous note's pitch:
+            # it ends before its own attack, a zero-length note at the
+            # previous note's tail just before a note change (one at a new
+            # pitch can be a real note's start: g7 synth). It stays for the merge and glide steps (they
+            # read the segment layout) and is dropped at the end unless one
+            # of them has extended it (the dict keeps the object alive, so
+            # its id is not reused)
+            ghosts[id(notes[-1])] = (notes[-1], notes[-1].offset)
+    if MONO_MERGE and len(notes) > 1:
+        notes = _merge_mono_splits(y, sr, notes)
+    env = None
+    if (MONO_GLIDE_MAX and len(notes) > 1) or (MONO_ONSET_REFINE and notes):
+        env, _low = onset_envelope(resample(y, sr, ANALYSIS_SR))
+    if MONO_GLIDE_MAX and len(notes) > 1:
+        notes = _merge_glides(notes, env)
+    if MONO_ONSET_REFINE and notes:
+        for n in notes:
+            n.onset = _envelope_attack(env, n.onset)
+    if ghosts:
+        notes = [n for n in notes
+                 if not (id(n) in ghosts and ghosts[id(n)][0] is n and n.offset <= ghosts[id(n)][1])]
     return notes
 
 
-def detect_notes(y, sr, method="auto") -> Tuple[str, List[RawNote]]:
+MONO_PITCH_SPLIT = True   # split a segment where its pitch changes and stays changed
+MONO_SPLIT_MIN = 0.3      # seconds: only segments at least this long are tracked
+MONO_SPLIT_HOP = 1024     # samples between pitch frames (2048-sample frames)
+MONO_SPLIT_HOLD = 3       # frames each side of the change must hold their pitch
+MONO_SPLIT_GAP = 3        # frames of junk allowed between the two
+MONO_SPLIT_PART = 0.15    # seconds: each part of a split at least this long
+
+
+def _pitch_splits(y, sr, start: int, end: int, min_hz: Optional[float] = None,
+                  octave_ratio: float = 0.9):
+    """[(start, end)] of one flux segment split where the f0 moves to a new
+    semitone and holds it. The flux segmenter misses a soft attack (a
+    SoundFont flute on a Demucs stem: a 69 at 2.4 s inside a 72 held from
+    1.8 s), so the new note is lost or starts at the next tremolo pulse.
+    Each side of a split holds its pitch for MONO_SPLIT_HOLD frames; the
+    new segment starts at the first frame of the new pitch (detect_mono
+    puts the onset 1024 samples in, the frame's centre)."""
+    from audio_transcribe import _detect_pitch_autocorrelation
+    from pitch import freq_to_midi
+    frame = 2048
+    if end - start < max(MONO_SPLIT_MIN * sr, 2 * frame):
+        return [(start, end)]
+    # frames run on past the end so a change near it still shows a held run
+    pos = list(range(start, min(end + MONO_SPLIT_HOLD * MONO_SPLIT_HOP, len(y) - frame + 1),
+                     MONO_SPLIT_HOP))
+    mid = []
+    for p in pos:
+        f = _detect_pitch_autocorrelation(y[p:p + frame], sr, min_hz, octave_ratio)
+        mid.append(freq_to_midi(f) if f else None)
+    # runs of one pitch held MONO_SPLIT_HOLD frames; a change is two such
+    # runs of different pitches with at most MONO_SPLIT_GAP frames between
+    # them (the transition frames read junk: bleed, the bass)
+    runs = []
+    i = 0
+    while i < len(mid):
+        j = i
+        while j < len(mid) and mid[j] == mid[i]:
+            j += 1
+        if mid[i] is not None and j - i >= MONO_SPLIT_HOLD:
+            runs.append((i, j, mid[i]))
+        i = j
+    cuts = [(max(start, pos[a[1]] - 1024), a[2], b[2]) for a, b in zip(runs, runs[1:])
+            if a[2] != b[2] and b[0] - a[1] <= MONO_SPLIT_GAP]
+    # a segment that starts at a note change (the flux segment starts half
+    # a frame early) or ends at one reads the neighbouring note for a few
+    # frames: a part shorter than MONO_SPLIT_PART at the segment's start
+    # or end with the pitch the neighbouring audio has is that note's
+    # tail, not a note (a duplicate of the neighbour: g6 at 60 bpm, F1
+    # 1.00 to 0.78). A short first part with a pitch of its own still
+    # splits (g3 synth lead: an octave-down read over the chord attack
+    # before the real pitch, melody 0.97 to 0.67 without that split).
+    part = MONO_SPLIT_PART * sr
+
+    def near(lo, hi):
+        if lo < 0 or hi > len(y) or hi - lo < frame:
+            return None
+        f = _detect_pitch_autocorrelation(y[lo:hi], sr, min_hz, octave_ratio)
+        return freq_to_midi(f) if f else None
+
+    edges = [start]
+    for c, m0, m1 in cuts:
+        if c - edges[-1] < part and edges[-1] == start and m0 == near(start - frame, start):
+            continue
+        if end - c < part and m1 == near(end, end + frame):
+            continue
+        edges.append(c)
+    edges.append(end)
+    return [(a, b) for a, b in zip(edges, edges[1:]) if b > a]
+
+
+MONO_BANDS = True         # mono on a mix: bass from the lows and a lead from the highs when both play
+MONO_BAND_LOW_HZ = 180.0  # low-pass corner of the bass band (F#3)
+MONO_BAND_MIN_RMS = 0.15  # the bass band needs this share of the mix RMS
+MONO_BASS_ALT_HZ = 140.0  # second, lower bass band (0: off): reads the bass under a low chord tone
+MONO_BASS_ALT_MAX_HZ = 133.0  # ... and its f0 wins only under this (C3)
+MONO_BASS_PITCH_SKIP = 0.12  # seconds of a bass-band segment's attack the f0 reading skips (a kick)
+MONO_BAND_HARM = 3.5      # high-pass corner of the lead band: this many times the median bass f0
+MONO_BAND_MIN_HZ = 200.0  # ... and at least this
+MONO_BAND_FLOOR = 0.7     # lowest f0 read in the lead band, as a share of its corner
+MONO_BAND_OVERLAP = 0.5   # share of lead-band notes that must sound over a bass-band note
+MONO_LEAD_OCTAVE = 0.9    # lead band: autocorrelation share at which the higher octave wins
+
+
+def _mono_bands(y, sr) -> Optional[List[RawNote]]:
+    """Bass and lead read by the one-f0 segmenter from two bands, or None
+    when the audio does not hold both. On a melody + bass mix the
+    autocorrelation of the whole signal locks onto the bass period, so the
+    lead is lost (g6: melody F1 0.0). The bass band is the audio under
+    MONO_BAND_LOW_HZ; the lead band is the audio above MONO_BAND_HARM
+    times the median bass f0, searched for f0s down to MONO_BAND_FLOOR of
+    that corner only (about 2.45 times the bass f0): the bass's 2nd-4th
+    harmonics, strong on a SoundFont bass, otherwise read as lead notes.
+    A lead with weak upper harmonics (a triangle) loses some notes. Both bands
+    are kept only when the bass band carries MONO_BAND_MIN_RMS of the
+    level and most lead-band notes sound over a bass-band note (a
+    monophonic line that crosses the corner alternates between the bands
+    instead). Lead notes under the corner are lost."""
+    def level(a):
+        return float(np.sqrt(np.mean(np.asarray(a, dtype=np.float64) ** 2)))
+    full = level(y)
+    yl = lowpass(y, sr, MONO_BAND_LOW_HZ)
+    if full <= 0 or level(yl) < MONO_BAND_MIN_RMS * full:
+        return None
+    alt = lowpass(y, sr, MONO_BASS_ALT_HZ) if MONO_BASS_ALT_HZ > 0 else None
+    low = [n for n in detect_mono(yl, sr, y_alt=alt, alt_range=(0.0, MONO_BASS_ALT_MAX_HZ),
+                                  pitch_skip=MONO_BASS_PITCH_SKIP)
+           if n.midi <= BASS_MAX_MIDI + 2]
+    if len(low) < 4:
+        return None
+    high = _lead_band(y, sr, low)
+    if not high:
+        return None
+    over = sum(any(l.onset < h.offset and h.onset < l.offset for l in low) for h in high)
+    if over < MONO_BAND_OVERLAP * len(high):
+        return None
+    return sorted(low + high, key=lambda r: (r.onset, r.midi))
+
+
+def _lead_band(y, sr, bass: List[RawNote]) -> List[RawNote]:
+    """The one-f0 segmenter on the audio above MONO_BAND_HARM times the
+    median f0 of the bass line, searched down to MONO_BAND_FLOOR of that
+    corner (see _mono_bands)."""
+    med = float(np.median([n.midi for n in bass]))
+    fc = max(MONO_BAND_MIN_HZ, MONO_BAND_HARM * 440.0 * 2.0 ** ((med - 69) / 12.0))
+    return detect_mono(highpass(y, sr, fc), sr, min_hz=MONO_BAND_FLOOR * fc,
+                       octave_ratio=MONO_LEAD_OCTAVE)
+
+
+MONO_MERGE = True         # join same-pitch segments with no level dip between them
+MONO_MERGE_DIP = 0.5      # a dip under this share of the quieter side's peak keeps the split
+MONO_MERGE_MAX = 0.28     # seconds: only a split this soon after the last one can be a pulse
+
+
+def _merge_mono_splits(y, sr, notes):
+    """Join consecutive same-pitch segments that the segmenter split on a
+    vibrato or tremolo pulse (a SoundFont flute: a split every 230 ms of a
+    held note, 75 segments for 31 notes). A re-played note has its level
+    dip before the new attack; a pulse inside a held note does not dip
+    under MONO_MERGE_DIP of the quieter side's peak. The level alone does
+    not tell a pulse from a re-played bass note (a SoundFont bass decays
+    and re-attacks without a deep dip), so only a split within
+    MONO_MERGE_MAX of the previous segment start is a merge candidate:
+    pulses come every 70-280 ms, re-played notes in the test songs every
+    300 ms or more."""
+    hop = max(1, sr // 200)
+    win = max(1, sr // 100)
+    rms = np.sqrt(np.convolve(np.asarray(y, dtype=np.float64) ** 2, np.ones(win) / win,
+                              mode="same")[::hop])
+    out = [notes[0]]
+    last = notes[0].onset
+    for n in notes[1:]:
+        p = out[-1]
+        short, last = n.onset - last <= MONO_MERGE_MAX, n.onset
+        if n.midi == p.midi and short:
+            i = int(n.onset * sr / hop)
+            a, b = int(p.onset * sr / hop), int(n.offset * sr / hop) + 1
+            lo = rms[max(a, i - 12):i + 4].min(initial=np.inf)
+            hi = min(rms[a:i].max(initial=0.0), rms[i:b].max(initial=0.0))
+            if hi > 0 and lo >= MONO_MERGE_DIP * hi:
+                p.offset = n.offset
+                p.amp = max(p.amp, n.amp)
+                continue
+        out.append(n)
+    return out
+
+
+MONO_GLIDE_MAX = 0.2      # seconds: a shorter segment can be a note's attack read at a passing pitch (0 = off)
+MONO_GLIDE_SEMI = 2       # ... when the next segment is this close in pitch
+MONO_GLIDE_GAP = 0.08     # ... and starts this soon after it ends
+MONO_GLIDE_RISE = 0.6     # ... and has no attack: its onset strength under this share of the segment's
+
+
+def _merge_glides(notes: List[RawNote], env) -> List[RawNote]:
+    """Join a note's attack, read at a passing pitch, to the note. A segment
+    that starts on a note change sees the previous note's tail in its
+    first frames, so the one-f0 segmenter reads a pitch between the two
+    for a short segment and the real pitch in the next one, which starts
+    too late (g7 synth lead: 66 then 64 for a 64 at 0.6 s). A segment
+    shorter than MONO_GLIDE_MAX, whose pitch lies strictly between the
+    previous note's and the next's (or is within MONO_GLIDE_SEMI of the
+    next when there is no previous), that runs into the next segment and
+    whose next segment starts with no attack (onset envelope under
+    MONO_GLIDE_RISE of the segment's own) is merged into the next one with
+    its own onset. A fast stepwise run (g6 at 128-174 bpm) has an attack
+    on every note (ratio 0.7-2.5; the glides 0.33-0.54)."""
+    def strength(t):
+        i = int(round(t * ONSET_FPS))
+        return float(env[max(0, i - 3):i + 4].max(initial=0.0))
+    out: List[RawNote] = []
+    i = 0
+    while i < len(notes):
+        a = notes[i]
+        b = notes[i + 1] if i + 1 < len(notes) else None
+        if (b is not None and a.offset - a.onset < MONO_GLIDE_MAX
+                and b.onset - a.offset <= MONO_GLIDE_GAP and 0 < abs(a.midi - b.midi) <= MONO_GLIDE_SEMI):
+            prev = out[-1].midi if out else None
+            between = prev is None or min(prev, b.midi) < a.midi < max(prev, b.midi)
+            if between and strength(b.onset) < MONO_GLIDE_RISE * strength(a.onset):
+                out.append(RawNote(a.onset, b.offset, b.midi, max(a.amp, b.amp)))
+                i += 2
+                continue
+        out.append(a)
+        i += 1
+    return out
+
+
+MONO_ONSET_REFINE = True
+MONO_REFINE_BACK = 0.04   # seconds the onset may move back
+
+
+def _envelope_attack(env, onset, fps=ONSET_FPS):
+    """The attack of a mono segment from the finer onset envelope: the
+    envelope's peak up to MONO_REFINE_BACK before the segment start (or
+    shortly after it) when that peak comes first. The segmenter's flux
+    (2048-sample frames, hop 512, linear magnitude) peaks where a soft
+    attack (a SoundFont flute, a bowed string) has most of its rise,
+    30-50 ms after the note starts; the log-magnitude envelope peaks
+    near the start. A sharp attack peaks in both at once and keeps its
+    onset. The onset only ever moves back."""
+    if onset <= 0 or not len(env):
+        return onset
+    a = max(1, int(np.floor((onset - MONO_REFINE_BACK) * fps)))
+    b = min(len(env) - 2, int(np.ceil((onset + 0.02) * fps)))
+    if b < a:
+        return onset
+    j = a + int(np.argmax(env[a:b + 1]))
+    if env[j] <= 0 or env[j] < env[j - 1]:
+        return onset                 # the window starts on a falling slope: no peak in it
+    return min(onset, j / fps)
+
+
+def detect_notes(y, sr, method="auto", mix: bool = False) -> Tuple[str, List[RawNote]]:
+    """mix: y is a full mix (not a stem): lets the mono method split bands."""
     if method == "auto":
         method = "basic-pitch" if basic_pitch_available() else "cqt"
     if method == "basic-pitch":
@@ -846,7 +1235,7 @@ def detect_notes(y, sr, method="auto") -> Tuple[str, List[RawNote]]:
     if method == "cqt":
         return method, detect_cqt(y, sr)
     if method == "mono":
-        return method, detect_mono(y, sr)
+        return method, detect_mono(y, sr, bands=mix)
     raise TranscribeError(f"unknown method {method!r}; choose one of {', '.join(METHODS)}")
 
 
@@ -960,6 +1349,7 @@ def _peaks(x, thresh, min_gap):
 
 
 DRUM_THRESH = 0.3         # activation peak vs the component's strong-hit level
+DRUM_HAT_THRESH = 0.2     # the same for the hihat component (the snare noise in it sets the strong level)
 DRUM_RISE = 1.6           # and it must rise this much over the frames before it
 DRUM_MIN_LEVEL = 0.04     # component energy vs the strongest component, else ignored
 DRUM_ADAPT = True
@@ -967,18 +1357,69 @@ DRUM_COMPRESS = 0.7       # NMF on magnitude ** this (below 1 weights quiet high
 DRUM_SNARE_NOISE = 0.05  # attack energy above 1 kHz vs 150-400 Hz for a snare
 DRUM_SNARE_BODY = 0.5     # at a kick: 150-400 Hz attack vs below 150 Hz for a snare
 DRUM_LATENCY = 0.0        # seconds added to every onset
+DRUM_KICK_LOW = 1.0       # at a snare: below-150 Hz attack vs 150-400 Hz for a kick (0: off)
+DRUM_KICK_ONSET = True    # kick onset: the broadband flux peak before the activation peak
+DRUM_KICK_BACK = 0.07     # seconds searched back from the kick's activation peak
 
 
-def detect_drums(y: np.ndarray, sr: int, pieces: str = "full") -> List[DrumHit]:
+def _kick_onset_flux(y):
+    """Broadband onset flux (log band energy, half-wave rectified, summed
+    over the bands) on the drum frame grid."""
+    mag = _stft_mag(y, DRUM_FFT, DRUM_HOP)
+    bm, _c = _drum_band_matrix()
+    lb = np.log1p(100.0 * (mag @ bm) / ((mag @ bm).max() + 1e-12))
+    return np.maximum(0.0, np.diff(lb, axis=0, prepend=lb[:1])).sum(axis=1)
+
+
+DRUM_HPSS_TIME = 0.2      # percussive mask: median over this many seconds (harmonic part) ...
+DRUM_HPSS_BINS = 17       # ... against the median over this many frequency bins (percussive part)
+DRUM_HPSS_POWER = 1.0     # soft mask P^p / (P^p + H^p)
+DRUM_HPSS_MIN_HZ = 0.0    # bins below this keep their full magnitude
+
+
+def _percussive_mag(mag):
+    """mag (frames x bins, DRUM_FFT/DRUM_HOP) times a soft percussive mask
+    from median-filter harmonic/percussive separation: sustained pitched
+    partials (strums, pads, a lead) are held across frames and go to the
+    harmonic part, drum hits spread across bins and stay. mag unchanged
+    without scipy."""
+    try:
+        from scipy.ndimage import median_filter
+    except ImportError:
+        return mag
+    t = max(3, int(round(DRUM_HPSS_TIME * DRUM_FPS)) | 1)
+    harm = median_filter(mag, size=(t, 1))
+    perc = median_filter(mag, size=(1, DRUM_HPSS_BINS))
+    p, h = perc.astype(np.float64) ** DRUM_HPSS_POWER, harm.astype(np.float64) ** DRUM_HPSS_POWER
+    mask = p / (p + h + 1e-20)
+    if DRUM_HPSS_MIN_HZ > 0:
+        freqs = np.fft.rfftfreq(DRUM_FFT, 1.0 / ANALYSIS_SR)
+        mask[:, freqs < DRUM_HPSS_MIN_HZ] = 1.0
+    return (mag * mask).astype(np.float32)
+
+
+def detect_drums(y: np.ndarray, sr: int, pieces: str = "full", onset_audio=None,
+                 percussive: bool = False, thresh_scale: float = 1.0,
+                 dup_gap: Optional[float] = None) -> List[DrumHit]:
     """Drum hits in a drum stem: log-band spectrogram, three-component NMF
     (kick, snare, hihat) from fixed starting templates, onsets by peak
     picking on each component's activation. With pieces="full", hihat
     hits that ring clearly longer than the track's typical hihat are
-    relabeled openhat, and very long ones crash."""
+    relabeled openhat, and very long ones crash. onset_audio: audio
+    (same rate as y) that kick onsets are timed on, e.g. the full mix
+    when y is a separated drum stem; default y. percussive: y is a full
+    mix (no drum stem), so the pitched parts are masked out first
+    (_percussive_mag). thresh_scale multiplies the peak thresholds
+    (DRUM_THRESH, DRUM_HAT_THRESH). dup_gap: seconds for
+    _drop_near_duplicates (default DRUM_DUP_GAP)."""
+    if onset_audio is not None:
+        onset_audio = resample(np.asarray(onset_audio, dtype=np.float32), sr, ANALYSIS_SR)
     y = resample(np.asarray(y, dtype=np.float32), sr, ANALYSIS_SR)
     if len(y) < ANALYSIS_SR // 10 or not np.any(y):
         return []
     mag = _stft_mag(y, DRUM_FFT, DRUM_HOP)
+    if percussive:
+        mag = _percussive_mag(mag)
     bm, _centers = _drum_band_matrix()
     v = (mag @ bm).T.astype(np.float64)                       # bands x frames
     if v.max() <= 0:
@@ -1008,7 +1449,8 @@ def detect_drums(y: np.ndarray, sr: int, pieces: str = "full") -> List[DrumHit]:
         floor = 0.02 * strong
         for i in cand:
             before = act[max(0, i - floor_n - 2):max(1, i - 1)].min()
-            if act[i] < DRUM_THRESH * strong or act[i] < DRUM_RISE * (before + floor):
+            thresh = thresh_scale * (DRUM_HAT_THRESH if name == "hihat" else DRUM_THRESH)
+            if act[i] < thresh * strong or act[i] < DRUM_RISE * (before + floor):
                 continue
             if name == "snare":
                 # a snare has noise above 1 kHz; a kick's pitch sweep through
@@ -1026,6 +1468,40 @@ def detect_drums(y: np.ndarray, sr: int, pieces: str = "full") -> List[DrumHit]:
             while j > 0 and i - j < 4 and act[j - 1] < act[j] and act[j - 1] > before + 0.2 * (act[i] - before):
                 j -= 1
             hits.append([j / DRUM_FPS + DRUM_LATENCY, name, float(act[i]), i, k])
+    if DRUM_KICK_LOW > 0:
+        # the mirror of the snare-at-kick rule: a snare's 150-400 Hz body
+        # also excites the kick component (the FluidR3 snare gave a kick
+        # on 14 of 16 snare hits), so a kick at a snare hit must carry more
+        # attack below 150 Hz than in the snare's body band
+        snares = [x[3] for x in hits if x[1] == "snare"]
+        keep = []
+        for x in hits:
+            if x[1] == "kick" and any(abs(x[3] - i) <= 3 for i in snares):
+                i = x[3]
+                d = np.maximum(0.0, v[:, i:i + 4].max(axis=1) - v[:, max(0, i - 5):max(1, i - 1)].mean(axis=1))
+                if d[lo_b].sum() < DRUM_KICK_LOW * d[body_b].sum():
+                    continue
+            keep.append(x)
+        hits = keep
+    if DRUM_KICK_ONSET:
+        # a kick's low body builds up over a few cycles: its activation
+        # peaks 40-50 ms after the beater's click (FluidR3 kit), and in a
+        # separated stem the click and the pitch sweep's head may be left
+        # in another stem (60 ms late on the reference kit). The click is
+        # the broadband flux peak just before the activation peak.
+        flux = _kick_onset_flux(onset_audio if onset_audio is not None else y)
+        back = int(round(DRUM_KICK_BACK * DRUM_FPS))
+        for x in hits:
+            if x[1] != "kick":
+                continue
+            i = min(x[3], len(flux) - 1)
+            lo = max(0, i - back)
+            if i > lo:
+                f = lo + int(np.argmax(flux[lo:i + 1]))
+                x[0] = min(x[0], f / DRUM_FPS + DRUM_LATENCY)
+    gap = DRUM_DUP_GAP if dup_gap is None else dup_gap
+    if gap > 0:
+        hits = _drop_near_duplicates(hits, gap)
     if pieces == "full":
         _label_cymbals(hits, h)
     out = []
@@ -1034,6 +1510,31 @@ def detect_drums(y: np.ndarray, sr: int, pieces: str = "full") -> List[DrumHit]:
         top = max(x[2] for x in sel) or 1.0
         out += [DrumHit(round(max(0.0, x[0]), 4), name, min(1.0, x[2] / top)) for x in sel]
     return sorted(out, key=lambda d: (d.onset, d.piece))
+
+
+DRUM_DUP_GAP = 0.1        # seconds: a hit this close to a stronger hit of its component is dropped (0: off)
+DRUM_DUP_16TH = 0.8       # ... but at most this share of a 16th at the song's tempo (transcribe_stems)
+
+
+def _drop_near_duplicates(hits, gap):
+    """Drop a hit that comes within gap seconds of a stronger hit of the
+    same component: DRUM_DUP_GAP, or DRUM_DUP_16TH of a 16th once the
+    tempo is known, whichever is shorter, so real 16ths are kept at any
+    tempo (16ths at 150 bpm are 100 ms apart; transcribe_stems detects
+    the hits again with the shorter gap above 120 bpm). On a drum stem
+    the bass and the other stems bleed in and double a hit 85-100 ms
+    later (g4 sf2: drum F1 0.723 without the drop, 0.741 with it). On
+    the mix (the fallback) strum and lead attacks fire the hihat component every
+    60-70 ms (g4 synth: 98 hihats for 64), and the extra hits quantize to
+    the 16ths between the eighth-note hihats; the peak picker's own
+    55 ms gap lets them through. Keeping only clearly weaker neighbours
+    (under 0.8 of the stronger hit) dropped half as many."""
+    keep = []
+    for x in sorted(hits, key=lambda x: -x[2]):
+        if any(x[4] == k[4] and abs(x[0] - k[0]) < gap for k in keep):
+            continue
+        keep.append(x)
+    return sorted(keep, key=lambda x: x[3])
 
 
 def _label_cymbals(hits, h):
@@ -1192,7 +1693,7 @@ def lead_path(notes: List[QNote], by_start=None, score=None) -> List[QNote]:
             by_start.setdefault(q.start, []).append(q)
     half = Fraction(1, 2)
     cands = []                       # (note, reward)
-    sounding: List[QNote] = []
+    sounding: List[Tuple[QNote, float]] = []     # (held note, its ghost score)
     for start in sorted(by_start):
         group = by_start[start]
         # notes held from earlier onsets (ending at least half a beat later)
@@ -1436,6 +1937,15 @@ def highpass(y: np.ndarray, sr: int, fc: float, order: int = UPPER_BAND_ORDER) -
     return np.fft.irfft(spec * g, n=len(y)).astype(np.float32)
 
 
+def lowpass(y: np.ndarray, sr: int, fc: float, order: int = UPPER_BAND_ORDER) -> np.ndarray:
+    """Zero-phase low-pass with a Butterworth magnitude response (one FFT)."""
+    y = np.asarray(y, dtype=np.float64)
+    spec = np.fft.rfft(y)
+    f = np.fft.rfftfreq(len(y), 1.0 / sr)
+    g = 1.0 / np.sqrt(1.0 + (f / fc) ** (2 * order))
+    return np.fft.irfft(spec * g, n=len(y)).astype(np.float32)
+
+
 def upper_band_candidates(y, sr, method, raw: List[RawNote], low_midi: int) -> List[RawNote]:
     """Notes from MELODY_MIN_MIDI.. found only once the audio under the
     lead's register is filtered out. Loud bass, pads and chords pull the
@@ -1531,6 +2041,11 @@ def _check_args(triplets, time_sig):
 STEADY_GRID = True        # one tempo, steady grid, when every window agrees on the tempo
 STEADY_WIN_SEC = 16.0
 STEADY_TOL = 0.03
+CONST_GRID_TIES = True    # tied constant grids: middle tempo, middle phase
+CONST_GRID_TOL = 0.01     # grid strengths this close to the best count as tied
+STEADY_SHORT = True       # clips under two windows: windows of half the clip, if that is
+STEADY_MIN_SEC = 8.0      # ... at least this long
+STEADY_POLY_MIN = 0.4     # a polyrhythm window keeps this share of its peak at the beat period
 
 
 def _steady_tempo(env, bpm, fps=ONSET_FPS):
@@ -1539,6 +2054,10 @@ def _steady_tempo(env, bpm, fps=ONSET_FPS):
     and beat-interval wobble in the tracked beats is the tracker slipping
     onto syncopated or triplet accents, not a tempo change."""
     win = int(STEADY_WIN_SEC * fps)
+    if STEADY_SHORT and len(env) < 2 * win:
+        # a short clip still gets three half-overlapping windows; with one
+        # window there would be nothing to compare
+        win = max(int(STEADY_MIN_SEC * fps), len(env) // 2)
     if len(env) < 2 * win:
         return False
     for a in range(0, len(env) - win + 1, win // 2):
@@ -1552,8 +2071,12 @@ def _steady_tempo(env, bpm, fps=ONSET_FPS):
             return False
         j = lo + int(np.argmax(ac[lo:hi + 1]))
         ratio = (j + _parabolic(ac, j)) / period
+        at_beat = np.interp(period, np.arange(len(ac)), ac)
         polyrhythm = any(abs(ratio / k - 1.0) < 0.03 for k in (2 / 3, 3 / 2, 3 / 4, 4 / 3))
-        if np.interp(period, np.arange(len(ac)), ac) < 0.9 * ac[j] and not polyrhythm:
+        # dotted or triplet accents leave the beat period in the window; a
+        # tempo change by 3/4 or 4/3 (100 to 75 bpm) leaves nothing there
+        polyrhythm = polyrhythm and at_beat >= STEADY_POLY_MIN * ac[j]
+        if at_beat < 0.9 * ac[j] and not polyrhythm:
             return False                   # another period rules this window
         if polyrhythm:
             continue                       # dotted / triplet accents over the same beat
@@ -1579,24 +2102,41 @@ def _constant_grid(env, bpm, tracked):
     if len(tracked) < 8:
         return None
     lo, hi = float(tracked[0]), float(tracked[-1])
-    best = None
+    found = []
     for b in np.arange(bpm * 0.995, bpm * 1.005 + 1e-9, bpm * 0.0005):
         per = 60.0 * ONSET_FPS / b
         n = int((hi - lo) / per) + 2
         for ph in np.arange(0.0, per, 0.5):
             frames = lo + ph - (per if ph > per / 2 else 0.0) + per * np.arange(n + 1)
             frames = frames[(frames >= lo - per / 2) & (frames <= hi + per / 2)]
-            sc = _beat_strength(env, frames)
-            if best is None or sc > best[0]:
-                best = (sc, frames)
-    return None if best is None else best[1]
+            found.append((_beat_strength(env, frames), b, ph, frames))
+    if not found:
+        return None
+    if not CONST_GRID_TIES:
+        return max(found, key=lambda f: f[0])[3]
+    # the strength takes the envelope peak within a frame either side, so
+    # neighbouring tempos and phases score about the same (g1: 99.82 to
+    # 100.12 bpm within 0.5%), and the strict best among them is noise
+    # that biased the grid by 0.2% (40 ms over 20 s). Of the grids within
+    # CONST_GRID_TOL of the best, take the middle tempo and the middle of
+    # its phases.
+    top = max(f[0] for f in found)
+    tied = [f for f in found if f[0] >= top * (1.0 - CONST_GRID_TOL) - 1e-9]
+    bs = sorted(set(f[1] for f in tied))
+    b0 = bs[len(bs) // 2]
+    per0 = 60.0 * ONSET_FPS / b0
+    run = sorted((f for f in tied if f[1] == b0),
+                 key=lambda f: f[2] - (per0 if f[2] > per0 / 2 else 0.0))
+    return run[len(run) // 2][3]
 
 
-def _beat_grid(env, low_env, raw: List[RawNote], dur_sec: float, tempo_bpm, time_sig, triplets):
+def _beat_grid(env, low_env, raw: List[RawNote], dur_sec: float, tempo_bpm, time_sig, triplets,
+               calib: Optional[List[RawNote]] = None):
     """Tempo and beat grid from an onset envelope (env, low_env) and the
-    raw notes (grid anchor and latency calibration). Returns
-    (bpm, beat_times, beats_per_bar, tempo_changes); beat_times[0] is
-    the downbeat of bar 1."""
+    raw notes (grid anchor and latency calibration). calib: the onsets
+    the grid's latency is calibrated to instead of raw (drum hits).
+    Returns (bpm, beat_times, beats_per_bar, tempo_changes);
+    beat_times[0] is the downbeat of bar 1."""
     num, den = time_sig
     bpm = float(tempo_bpm) if tempo_bpm else estimate_tempo(env)
     beat_frames = track_beats(env, bpm) if tempo_bpm is None else None
@@ -1649,13 +2189,14 @@ def _beat_grid(env, low_env, raw: List[RawNote], dur_sec: float, tempo_bpm, time
 
     # calibrate: shift the grid by the median onset residual, so the
     # tracker's and the note detector's onset latencies agree
+    cal = calib if calib else raw
     for _ in range(2):
-        notes, _trip = quantize(raw, beat_times, beats_per_bar, triplets)
+        notes, _trip = quantize(cal, beat_times, beats_per_bar, triplets)
         if not notes:
             break
         est = _interp_extrap(np.array([float(q.start) for q in notes]),
                              np.arange(len(beat_times), dtype=float), beat_times)
-        ons = np.array(sorted(r.onset for r in raw))
+        ons = np.array(sorted(r.onset for r in cal))
         resid = [ons[np.argmin(np.abs(ons - e))] - e for e in est]
         shift = float(np.median(resid))
         if abs(shift) < 1e-4:
@@ -1672,13 +2213,13 @@ def _beat_grid(env, low_env, raw: List[RawNote], dur_sec: float, tempo_bpm, time
     return bpm, beat_times, beats_per_bar, changes
 
 
-def transcribe_samples(y: np.ndarray, sr: int, method: str = "auto", tempo_bpm: float = None,
+def transcribe_samples(y: np.ndarray, sr: int, method: str = "auto", tempo_bpm: Optional[float] = None,
                        time_sig=(4, 4), triplets: str = "auto", split: bool = True,
-                       source_name: str = "audio", melody_model: str = None) -> Transcription:
+                       source_name: str = "audio", melody_model: Optional[str] = None) -> Transcription:
     if len(y) < sr // 10:
         raise TranscribeError("audio is too short to transcribe (need at least ~0.1s)")
     _check_args(triplets, time_sig)
-    method, raw = detect_notes(y, sr, method)
+    method, raw = detect_notes(y, sr, method, mix=True)
     env, low_env = onset_envelope(resample(y, sr, ANALYSIS_SR))
     bpm, beat_times, beats_per_bar, changes = _beat_grid(env, low_env, raw, len(y) / sr,
                                                          tempo_bpm, time_sig, triplets)
@@ -1753,6 +2294,8 @@ STEM_MIN_REL = 0.1       # a stem counts when its RMS is this much of the loudes
 STEM_MIN_RMS = 0.003     # and at least this (full scale 1.0)
 DRUM_FALLBACK = True      # kit hits from the mix when the separator leaves the drum stem silent
 DRUM_FALLBACK_SHARE = 0.04  # percussive energy share of "other" that marks a kit left there
+DRUM_FALLBACK_HPSS = True   # mask the pitched parts out of the mix before the fallback reads hits
+DRUM_FALLBACK_THRESH = 2.0  # and scale the peak thresholds by this: the masked mix keeps strum attacks
 
 
 def percussive_share(y: np.ndarray) -> float:
@@ -1775,9 +2318,14 @@ def percussive_share(y: np.ndarray) -> float:
     return float((e * (perc > harm)).sum() / total) if total > 0 else 0.0
 STEM_PITCH = "hybrid"     # notes per stem ("stems"), from the pitched stems summed ("sum"),
                           # or from the sum, each given to the stem that has it ("hybrid")
+MONO_STEM_LEAD_BAND = True  # mono on stems: read the lead from "other" above the bass harmonics (_lead_band)
+STEM_PITCH_MONO = "stems"  # STEM_PITCH for the mono method: one f0 per frame cannot read
+                           # bass and lead from their sum, so each stem is read alone
 STEM_PITCH_DRUMS = False  # keep the drum stem in the summed audio the notes are read from
 STEM_BEAT_ENV = "sum"    # onset envelope for the beat grid: mix, drums or sum
 BASS_STEM_MAX_MIDI = 64  # notes above E4 in the bass stem are bleed or harmonics
+DRUM_GRID_CALIB = False  # calibrate the grid latency to the drum-stem hits (not the notes)
+DRUM_GRID_MIN_HITS = 16  # ... when the drum stem gives at least this many
 
 
 def _owned(notes: List[RawNote], stem_notes: List[RawNote], tol: float = 0.06):
@@ -1790,10 +2338,10 @@ def _owned(notes: List[RawNote], stem_notes: List[RawNote], tol: float = 0.06):
                 for s in by.get(r.midi, ())) for r in notes]
 
 
-def transcribe_stems(stems: dict, method: str = "auto", tempo_bpm: float = None,
+def transcribe_stems(stems: dict, method: str = "auto", tempo_bpm: Optional[float] = None,
                      time_sig=(4, 4), triplets: str = "auto", vocals_as_melody: bool = False,
                      source_name: str = "audio", drums: bool = True,
-                     melody_model: str = None) -> Transcription:
+                     melody_model: Optional[str] = None) -> Transcription:
     """Transcribe from separated stems (keys drums, bass, other, vocals:
     WAV paths or (samples, sr) pairs). bass gives a one-note-at-a-time
     bass line, other gives chords and the lead melody, vocals is left out
@@ -1827,14 +2375,25 @@ def transcribe_stems(stems: dict, method: str = "auto", tempo_bpm: float = None,
     sr = ANALYSIS_SR
 
     method_used, raw_other, raw_bass, raw_voc = method, [], [], []
-    if STEM_PITCH == "stems":
+    stem_pitch = STEM_PITCH_MONO if method == "mono" and STEM_PITCH_MONO else STEM_PITCH
+    if stem_pitch == "stems":
         # each stem transcribed on its own
         if sig.get("other"):
-            method_used, raw_other = detect_notes(ys["other"], sr, method)
+            # with no bass stem, "other" holds the bass too (Demucs leaves a
+            # synth render all in "other"): read it as a mix, so the mono
+            # method can split the bass and lead bands (MONO_BANDS)
+            method_used, raw_other = detect_notes(ys["other"], sr, method, mix=not bass_from_stem)
         if bass_from_stem:
             method_b, rb = detect_notes(ys["bass"], sr, method)
             raw_bass = _monophonic([r for r in rb if r.midi <= BASS_STEM_MAX_MIDI], low=True)
             method_used = method_used if raw_other else method_b
+            if method == "mono" and MONO_STEM_LEAD_BAND and raw_other and len(raw_bass) >= 4:
+                # one f0 per frame on "other" (chords + lead) reads the
+                # chord's common period, an octave or two under the lead:
+                # read the lead from the band above the bass's harmonics
+                lead = _lead_band(ys["other"], sr, raw_bass)
+                if lead:
+                    raw_other = lead
         if lead_from_vocals:
             _m, rv = detect_notes(ys["vocals"], sr, method)
             raw_voc = _monophonic([r for r in rv if r.midi >= MELODY_MIN_MIDI - 12], low=False)
@@ -1851,7 +2410,7 @@ def transcribe_stems(stems: dict, method: str = "auto", tempo_bpm: float = None,
         pitched = sum(ys[k] for k in keys) if keys else np.zeros(n, np.float32)
         if np.any(pitched):
             method_used, raw_other = detect_notes(pitched, sr, method)
-        if STEM_PITCH == "sum":
+        if stem_pitch == "sum":
             bass_from_stem = lead_from_vocals = False
         if bass_from_stem and raw_other:
             _m, rb = detect_notes(ys["bass"], sr, method)
@@ -1867,17 +2426,21 @@ def transcribe_stems(stems: dict, method: str = "auto", tempo_bpm: float = None,
             raw_other = [r for r, o in zip(raw_other, mine) if not o]
             if not raw_voc:
                 lead_from_vocals = False
-    hits = detect_drums(ys["drums"], sr) if drums and drums_from_stem else []
-    drums_from_mix = False
-    if (drums and not drums_from_stem and DRUM_FALLBACK and "other" in ys
-            and percussive_share(ys["other"]) >= DRUM_FALLBACK_SHARE):
-        # a kit the separator could not pull out (synth drums: noise
-        # bursts and pitched sine kicks) is left in "other": take the
-        # hits from the mix of the stems instead
-        hits = detect_drums(sum(ys.values()), sr)
-        drums_from_mix = bool(hits)
+    def find_hits(dup_gap=None):
+        if drums and drums_from_stem:
+            return detect_drums(ys["drums"], sr, onset_audio=_mix(ys), dup_gap=dup_gap)
+        if (drums and DRUM_FALLBACK and "other" in ys
+                and percussive_share(ys["other"]) >= DRUM_FALLBACK_SHARE):
+            # a kit the separator could not pull out (synth drums: noise
+            # bursts and pitched sine kicks) is left in "other": take the
+            # hits from the mix of the stems instead
+            return detect_drums(_mix(ys), sr, percussive=DRUM_FALLBACK_HPSS,
+                                thresh_scale=DRUM_FALLBACK_THRESH, dup_gap=dup_gap)
+        return []
+    hits = find_hits()
+    drums_from_mix = bool(hits) and not drums_from_stem
 
-    mix = sum(ys.values())
+    mix = _mix(ys)
     env, low_env = onset_envelope(mix)
     if drums_from_stem and STEM_BEAT_ENV != "mix":
         d_env, d_low = onset_envelope(ys["drums"])
@@ -1890,8 +2453,19 @@ def transcribe_stems(stems: dict, method: str = "auto", tempo_bpm: float = None,
     anchor = raw + [RawNote(h.onset, h.onset + 0.05, -1, h.amp) for h in hits if not drums_from_mix]
     if not anchor:
         raise TranscribeError("no notes or drum hits found in the stems")
+    # the drum stem's hits are the tightest onsets there are (sharp
+    # attacks, one detector): the grid's latency is calibrated to them, not
+    # to the pitched notes, whose detector may sit late on soft attacks
+    calib = None
+    if DRUM_GRID_CALIB and drums_from_stem and len(hits) >= DRUM_GRID_MIN_HITS:
+        calib = [RawNote(h.onset, h.onset + 0.05, -1, h.amp) for h in hits]
     bpm, beat_times, bpb, changes = _beat_grid(env, low_env, anchor, n / sr, tempo_bpm,
-                                               time_sig, triplets)
+                                               time_sig, triplets, calib=calib)
+    # changes: (bar, bpm) for each tempo change; the fastest tempo sets the gap
+    gap16 = DRUM_DUP_16TH * 15.0 / max([bpm] + [c[1] for c in changes])
+    if hits and DRUM_DUP_GAP > gap16:
+        # fast song: the duplicate gap would drop real 16ths
+        hits = find_hits(gap16)
     notes, trip = [], set()
     ms = None if lead_from_vocals else _salience_module(melody_model)
     lead = None
@@ -1939,6 +2513,11 @@ def transcribe_stems(stems: dict, method: str = "auto", tempo_bpm: float = None,
                          "salience" if ms else ("vocals" if lead_from_vocals else "path"))
 
 
+def _mix(ys: dict) -> np.ndarray:
+    """The stems summed back (all padded to one length)."""
+    return np.sum(np.stack(list(ys.values())), axis=0)
+
+
 SALIENCE_STEMS = "mix"     # audio the salience lead is read from with stems: mix, other or pitched
 
 
@@ -1948,14 +2527,17 @@ def _salience_audio(ys: dict) -> np.ndarray:
     vocals) leave the drums or more out."""
     if SALIENCE_STEMS == "other" and "other" in ys:
         return ys["other"]
-    if SALIENCE_STEMS == "pitched":
-        return sum(ys[k] for k in ("bass", "other", "vocals") if k in ys)
-    return sum(ys.values())
+    pitched = [ys[k] for k in ("bass", "other", "vocals") if k in ys]
+    if SALIENCE_STEMS == "pitched" and pitched:
+        return np.sum(np.stack(pitched), axis=0)
+    return _mix(ys)
 
 
-def transcribe(path: str, method: str = "auto", tempo_bpm: float = None, time_sig=(4, 4),
-               triplets: str = "auto", split: bool = True, melody_model: str = None) -> Transcription:
+def transcribe(path: str, method: str = "auto", tempo_bpm: Optional[float] = None, time_sig=(4, 4),
+               triplets: str = "auto", split: bool = True, melody_model: Optional[str] = None) -> Transcription:
     y, sr = load_audio(path)
+    if sr is None:
+        raise TranscribeError(f"could not read a sample rate from {path!r}")
     return transcribe_samples(y, sr, method, tempo_bpm, time_sig, triplets, split,
                               os.path.basename(path), melody_model)
 

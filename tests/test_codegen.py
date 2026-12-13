@@ -2,9 +2,9 @@
 run, and sample-by-sample parity with the Python reference.
 
 Every program goes through the one renderer, so every C++ comparison uses
-the same tight bound: TOL_LSB = 1 int16 step per sample. On this machine
-the output matches the reference bit for bit; the one step leaves room for
-a libm/libmvec that rounds sin/exp/tanh differently."""
+the same bound: TOL_LSB = 0, bit for bit with the reference. The renderer
+computes every sin/exp/tanh in the same order as reference.py, so the 16-bit
+output is identical."""
 import sys, os
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
@@ -26,7 +26,7 @@ ROOT = os.path.join(os.path.dirname(__file__), "..")
 GXX = shutil.which("g++")
 requires_gxx = pytest.mark.skipif(GXX is None, reason="g++ not available on this machine")
 CXXFLAGS = ["-O3", "-march=native", "-ffast-math", "-flto", "-funroll-loops"]  # as tune.py
-TOL_LSB = 1
+TOL_LSB = 0
 
 
 def read_wav(path):

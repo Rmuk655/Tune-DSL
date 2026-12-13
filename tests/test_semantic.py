@@ -322,5 +322,54 @@ def test_nonzero_velocity_not_eliminated():
     assert result.dce_eliminated == 0
 
 
+_TEMPO_HEAD = "instrument lead = sine\npattern m { note C4 : 1 }\n"
+_SECTION = "instrument lead = sine\npattern m { note C4 : 1 }\nsection s { play lead m }\n"
+
+
+@pytest.mark.parametrize("src,msg", [
+    ("tempo 2401\n" + _TEMPO_HEAD + "play lead m\n", "at most 2400 bpm"),
+    ("tempo 0.5\n" + _TEMPO_HEAD + "play lead m\n", "at least 1 bpm"),
+    ("tempo 0\n" + _TEMPO_HEAD + "play lead m\n", "tempo must be positive"),
+    ("tempo 120 to 3000 over 2 bars\n" + _TEMPO_HEAD + "play lead m\n", "at most 2400 bpm"),
+    ("tempo 0.25 to 120 over 2 bars\n" + _TEMPO_HEAD + "play lead m\n", "at least 1 bpm"),
+    (_SECTION + "song { tempo 5000  s }\n", "at most 2400 bpm"),
+])
+def test_tempo_out_of_range_is_rejected(src, msg):
+    with pytest.raises(SemanticError, match=msg):
+        analyze(parse(src))
+
+
+def test_tempo_limits_are_accepted():
+    for bpm in ("1", "2400"):
+        r = analyze(parse(f"tempo {bpm}\n" + _TEMPO_HEAD + "play lead m\n"))
+        assert r.tempo_bpm == float(bpm)
+    analyze(parse("tempo 1 to 2400 over 4 beats\n" + _TEMPO_HEAD + "play lead m\n"))
+
+
+@pytest.mark.parametrize("src", [
+    "instrument a = sine\npattern m { note C4 : 1 @ 10.5 }\nplay a m\n",
+    "instrument a = sine\npattern m { chord [C4, E4] : 1 @ 11 }\nplay a m\n",
+    "instrument a = sine\npattern r { note C4 : 1 }\npattern m { use r @ 20 }\nplay a m\n",
+    "instrument a = sine\npattern m { note C4 : 1 }\nplay a m @ 1000\n",
+])
+def test_velocity_above_the_limit_is_rejected(src):
+    with pytest.raises(SemanticError, match="velocity must be at most 10"):
+        analyze(parse(src))
+
+
+def test_velocity_limit_is_accepted():
+    src = "instrument a = sine\npattern m { note C4 : 1 @ 10 }\nplay a m @ 1\n"
+    assert analyze(parse(src)).note_events["m"][0].velocity == 10.0
+
+
+def test_nested_velocity_product_is_capped():
+    # nested @ values multiply; the product has the one-@ limit too
+    src = "instrument a = sine\npattern m { note C4 : 1 @ 10 }\nplay a m @ 10\n"
+    with pytest.raises(SemanticError, match="combined velocity 100 is over 10"):
+        analyze(parse(src))
+    ok = "instrument a = sine\npattern m { note C4 : 1 @ 2 }\nplay a m @ 3\n"
+    analyze(parse(ok))
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

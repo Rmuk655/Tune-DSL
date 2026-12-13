@@ -44,9 +44,9 @@ def compile_cpp_backend(result, out_path):
         with open(cpp_path, "w") as f:
             f.write(cpp_src)
 
-        # -ffast-math only lets glibc's SIMD sin vectorize the sine note
-        # loop; the generated source turns the unsafe-math rewrites off for
-        # every loop, so the WAV matches the Python backend (see codegen.py)
+        # the generated source undoes what -ffast-math would change (unsafe
+        # math rewrites, glibc's SIMD sin/tanh, FTZ/DAZ), so the WAV matches
+        # the Python backend bit for bit (see codegen.py)
         compile_result = subprocess.run(
             ["g++", "-O3", "-march=native", "-ffast-math", "-flto", "-funroll-loops", "-o", exe_path, cpp_path],
             capture_output=True, text=True,

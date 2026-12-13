@@ -2,7 +2,8 @@
 
 ## Canonical platform
 
-Pure Python 3 (developed/tested at 3.12) plus NumPy for the core
+Pure Python 3.11 or newer (the Python backend calls `math.exp2`, new
+in 3.11; developed/tested at 3.12) plus NumPy for the core
 compiler and Python backend — this runs on Linux, macOS, or Windows
 with no OS-specific steps. The optional C++ and MLIR backends need
 their respective external toolchains (§3 below) and are most easily

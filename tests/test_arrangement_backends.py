@@ -27,8 +27,8 @@ requires_mlir = pytest.mark.skipif(
     reason="mlir-opt-21/mlir-translate-21/llc-21/gcc not all available on this machine",
 )
 
-# The C++ backend matches the reference to 1 LSB (in practice bit for bit);
-# the MLIR backend stays inside a <= 3 LSB budget on these pitches.
+# Both the C++ and the MLIR backend match the reference bit for bit
+# (0 LSB) on these programs.
 TEMPO_MAP = """
 tempo 120
 tempo 90 at bar 3
@@ -103,7 +103,7 @@ def test_cpp_matches_reference(tmp_path, name):
     r = analyze(parse(PARITY[name]))
     py_path = str(tmp_path / "py.wav")
     ref.write_wav(py_path, ref.render_program(r))
-    assert diff_max(py_path, compile_and_run_cpp(generate_cpp(r), tmp_path)) <= 1
+    assert diff_max(py_path, compile_and_run_cpp(generate_cpp(r), tmp_path)) == 0
 
 
 @requires_mlir
@@ -114,7 +114,7 @@ def test_mlir_matches_reference(tmp_path, name):
     mlir_path = str(tmp_path / "mlir.wav")
     ref.write_wav(py_path, ref.render_program(r))
     compile_and_run_mlir(r, mlir_path)
-    assert diff_max(py_path, mlir_path) <= 3
+    assert diff_max(py_path, mlir_path) == 0
 
 
 UNSUPPORTED = {
@@ -132,7 +132,7 @@ def test_cpp_renders_formerly_unsupported_feature(tmp_path, feature):
     r = analyze(parse(UNSUPPORTED[feature]))
     py_path = str(tmp_path / "py.wav")
     ref.write_wav(py_path, ref.render_program(r))
-    assert diff_max(py_path, compile_and_run_cpp(generate_cpp(r), tmp_path)) <= 1
+    assert diff_max(py_path, compile_and_run_cpp(generate_cpp(r), tmp_path)) == 0
 
 
 @requires_mlir
@@ -144,7 +144,7 @@ def test_mlir_renders_formerly_unsupported_feature(tmp_path, feature):
     mlir_path = str(tmp_path / "mlir.wav")
     ref.write_wav(py_path, ref.render_program(r))
     compile_and_run_mlir(r, mlir_path)
-    assert diff_max(py_path, mlir_path) <= 3
+    assert diff_max(py_path, mlir_path) == 0
 
 
 @requires_gxx

@@ -68,17 +68,34 @@ def test_kit_kick_energy_is_low():
 
 
 @requires_sf2
+def _balance(pan):
+    """(L - R) / (L + R) of the RMS of a centred GM lead at `pan`: 1 is left
+    only, -1 right only (a ratio L / R would divide by zero at pan -1,
+    where the right channel is silent)."""
+    info = InstrumentInfo("lead", "square", pan=pan, program=81)
+    out = render_sf2(_one_instrument(info, [NoteEvent(pitch_to_freq("A4"), 0.0, 1.0, "sine")]))
+    rms = np.sqrt(np.mean(out.astype(np.float64) ** 2, axis=0))
+    return (rms[0] - rms[1]) / (rms[0] + rms[1])
+
+
+@requires_sf2
 def test_pan_moves_the_stereo_image():
-    # tinysoundfont's CC10 shifts the preset's own pan by at most half the
-    # field, so hard pan is not fully one-sided: check the L/R balance moves
-    def balance(pan):
-        info = InstrumentInfo("lead", "square", pan=pan, program=81)
-        out = render_sf2(_one_instrument(info, [NoteEvent(pitch_to_freq("A4"), 0.0, 1.0, "sine")]))
-        rms = np.sqrt(np.mean(out.astype(np.float64) ** 2, axis=0))
-        return rms[0] / rms[1]
-    left, centre, right = balance(-1.0), balance(0.0), balance(1.0)
-    assert left > 1.5 * centre
-    assert right < centre / 1.5
+    # tinysoundfont's CC10 covers the whole field: pan -1 leaves the right
+    # channel silent, pan 1 leaves about 9 % on the left (CC10 stops at 127)
+    left, centre, right = _balance(-1.0), _balance(0.0), _balance(1.0)
+    assert left > 0.99
+    assert abs(centre) < 0.01
+    assert right < -0.8
+
+
+@requires_sf2
+def test_sample_pan_law_matches_the_synth():
+    # the sampled tabla and mridangam hits are panned by _pan_gains: it must
+    # place a source where tinysoundfont's CC10 places a centred preset
+    from sf2_render import _pan_gains
+    for pan in (-1.0, -0.5, 0.3, 1.0):
+        lg, rg = _pan_gains(pan)
+        assert abs((lg - rg) / (lg + rg) - _balance(pan)) < 0.01
 
 
 @requires_sf2
@@ -96,6 +113,13 @@ def test_gain_scales_amplitude_linearly():
     rms = lambda seg: np.sqrt(np.mean(seg ** 2))
     ratio = rms(out[2 * SR: 2 * SR + SR // 2]) / rms(out[: SR // 2])
     assert abs(ratio - 0.5) < 0.05
+
+
+def test_midi_velocity_rounds_to_the_note_on_range():
+    assert sf2_render._midi_velocity(1.0) == 127
+    assert sf2_render._midi_velocity(0.5) == 64
+    assert sf2_render._midi_velocity(0.0) == 1
+    assert sf2_render._midi_velocity(2.0) == 127
 
 
 @requires_sf2
@@ -125,7 +149,9 @@ def test_track_effect_applies_to_its_instrument_only():
             plays=[("a", "x"), ("b", "y")], instrument_info=info)
     dry = render_sf2(song([])).astype(np.float64)
     wet = render_sf2(song([("lowpass", [300.0])])).astype(np.float64)
-    hf = lambda seg: (lambda f, s: (s[f > 1500] ** 2).sum() / (s ** 2).sum())(*_spectrum(seg[:, 0]))
+    def hf(seg):
+        f, s = _spectrum(seg[:, 0])
+        return (s[f > 1500] ** 2).sum() / (s ** 2).sum()
     first, second = slice(0, SR // 2), slice(2 * SR, 2 * SR + SR // 2)
     assert hf(wet[first]) < 0.2 * hf(dry[first])           # `a` is filtered
     assert abs(hf(wet[second]) - hf(dry[second])) < 0.02 * hf(dry[second]) + 1e-12  # `b` is not
@@ -222,6 +248,54 @@ def test_generaluser_gs_plays_every_gm_program_and_the_drum_kits():
             synth.sounds_off(9)
 
 
+def _gu_note(sf, bank, program, key, velocity, drums=False):
+    import tinysoundfont
+    synth = tinysoundfont.Synth(samplerate=SR)
+    sfid = synth.sfload(sf)
+    synth.program_select(0, sfid, bank, program, drums)
+    synth.noteon(0, key, velocity)
+    return np.frombuffer(synth.generate(SR // 2), dtype=np.float32).reshape(-1, 2)[:, 0].copy()
+
+
+def _hf_share_db(x):
+    seg = x[SR // 20:]
+    p = np.abs(np.fft.rfft(seg * np.hanning(len(seg)))) ** 2
+    f = np.fft.rfftfreq(len(seg), 1.0 / SR)
+    return 10 * np.log10(p[f > 4000].sum() / p.sum() + 1e-20)
+
+
+@pytest.mark.skipif(not HAVE_TSF or not os.path.isfile(GU_PATH),
+                    reason="GeneralUser GS not downloaded (setup.sh) or tinysoundfont missing")
+def test_velocity_filter_layers_darken_soft_melodic_notes_only():
+    # GeneralUser's synth lead (program 81) has the same spectrum at every
+    # velocity in tinysoundfont; with the default velocity-to-cutoff
+    # modulator applied a soft note loses high end, a full one keeps it,
+    # and the drum kit (bank 128, which the sampled tabla matches) is untouched
+    data = open(GU_PATH, "rb").read()
+    patched = sf2_render.velocity_filter_layers(data, frozenset({80}))
+    assert patched != data and patched[:4] == b"RIFF"
+    soft = _hf_share_db(_gu_note(patched, 0, 80, 60, 32)) - _hf_share_db(_gu_note(data, 0, 80, 60, 32))
+    full = _hf_share_db(_gu_note(patched, 0, 80, 60, 127)) - _hf_share_db(_gu_note(data, 0, 80, 60, 127))
+    assert soft < -10.0 and abs(full) < 1.0
+    for key in (38, 60, 64):
+        assert np.array_equal(_gu_note(patched, 128, 0, key, 64, True),
+                              _gu_note(data, 128, 0, key, 64, True))
+    assert sf2_render.velocity_filter_layers(b"not a soundfont", frozenset({80})) == b"not a soundfont"
+    assert sf2_render.velocity_filter_layers(data, frozenset()) == data
+
+
+def test_velocity_filter_switch(monkeypatch, tmp_path):
+    path = str(tmp_path / "x.sf2")
+    with open(path, "wb") as f:
+        f.write(b"RIFF\0\0\0\0sfbk")
+    monkeypatch.setenv(sf2_render.ENV_VEL_FILTER, "0")
+    assert not sf2_render.vel_filter_enabled()
+    assert sf2_render._soundfont_for(path, {0}) == path
+    monkeypatch.delenv(sf2_render.ENV_VEL_FILTER)
+    assert sf2_render.vel_filter_enabled()
+    assert sf2_render._soundfont_for(path, set()) == path
+
+
 def test_write_wav_any_writes_stereo_and_mono(tmp_path):
     t = np.arange(SR // 10) / SR
     stereo = np.stack([0.5 * np.sin(2 * np.pi * 440 * t), np.zeros_like(t)], axis=1)
@@ -256,3 +330,14 @@ def test_render_sf2_kits_with_different_programs_is_render_error():
            "pattern h { hit kick : 1 }\nplay d h\nplay e h\n")
     with pytest.raises(Sf2RenderError, match="different programs"):
         render_sf2(analyze(parse(src)))
+
+
+@pytest.mark.skipif(not os.path.isfile(GU_PATH), reason="GeneralUser GS not downloaded (setup.sh)")
+def test_velocity_filter_layers_index_overflow_falls_back():
+    # every melodic program split 128 ways passes the SF2 16-bit bag/gen
+    # indices: fewer layers (or the font as it is), not a struct.error
+    with open(GU_PATH, "rb") as f:
+        sf = f.read()
+    out = sf2_render.velocity_filter_layers(sf, range(128), 128)
+    assert out[:4] == b"RIFF" and len(out) >= len(sf)
+    assert len(sf2_render.velocity_filter_layers(sf, [0])) > len(sf)

@@ -25,6 +25,7 @@ import os
 import shutil
 import struct
 import subprocess
+from typing import Optional
 
 import numpy as np
 
@@ -152,7 +153,7 @@ def _load_with_ffmpeg(path: str, ffmpeg: str):
     return np.frombuffer(out.stdout, dtype="<f4").astype(np.float32), sr
 
 
-def load_audio(path: str, sr: int = None):
+def load_audio(path: str, sr: Optional[int] = None):
     """Read any supported audio file as (mono float32 samples, sample_rate).
 
     WAV is read by the built-in RIFF parser. Other formats (FLAC, OGG,
@@ -186,6 +187,7 @@ def load_audio(path: str, sr: int = None):
         raise AudioReadError(
             f"could not read {path!r}: {'; '.join(errors)}. WAV is always supported; for "
             "FLAC/OGG/MP3 install soundfile (pip install -r requirements-transcribe.txt) or ffmpeg.")
+    assert rate is not None  # set together with samples
     if sr is not None and sr != rate:
         samples = resample(samples, rate, sr)
         rate = sr

@@ -24,6 +24,11 @@ source.tune -> lexer -> parser -> AST -> semantic analysis
   language, v2 arrangement features included.
 - 6 waveforms, 5 global audio effects, velocity, chord/strum/slide
   syntax, per-instrument envelope overrides.
+  Effect limits: `lowpass`/`highpass` cutoff 10 to 20000 Hz, `distortion` drive above 0 up
+  to 100, `tremolo` rate above 0 up to 100 Hz and depth above 0 up to 1, `delay` time and
+  `reverb` decay from one sample up to 30 s (`MAX_EFFECT_TAIL_SEC`), delay feedback -1 to 1,
+  reverb mix 0 to 1; write a negative argument in parentheses (`effect delay 0.3 (-0.5)`).
+  Tempo is 1 to 2400 bpm (`tempo`, ramps and tempo changes), velocity (`@`) 0 to 10.
 - **Song arrangement** (v2): tempo changes (`tempo 96 at bar 17`),
   time signatures, ties (`~`), triplets and other tuplets, a 27-piece
   `kit` (15 drum-kit pieces plus 12 tabla and mridangam strokes such as
@@ -40,7 +45,7 @@ source.tune -> lexer -> parser -> AST -> semantic analysis
 - **Mixing and mastering**: per-instrument parametric EQ (`eq peak 250 gain -2 on bass`),
   compressors, sidechain ducking from the kick (`duck from drums kick on bass`) and a
   `master pop` / `master default` bus with glue compression, stereo width, a BS.1770
-  loudness target and a true-peak-aware lookahead limiter, bit-exact on the C++ backend.
+  loudness target and a true-peak-aware lookahead limiter, bit-exact on the C++ and MLIR backends.
 - **Automation and send buses**: volume curves and fades per instrument or on the master
   (`automate volume [bar 1: -18 dB, bar 5: 0 dB] on pad`, `fade out 4 bars`), shared
   reverb/delay buses fed by sends (`bus room = reverb 2.0 1.0`, `send pad to room -9 dB`),
@@ -81,6 +86,8 @@ Optional extras:
 - Transcription: `pip install -r requirements-transcribe.txt` then `pip install --no-deps basic-pitch==0.4.0` (about 230 MB); `ffmpeg` on PATH also reads MP3.
 
 ## Quickstart
+
+Needs Python 3.11 or newer.
 
 ```bash
 python3 -m venv venv && source venv/bin/activate

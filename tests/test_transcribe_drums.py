@@ -201,6 +201,35 @@ def test_transcribe_stems_drum_stem_only():
     assert te.drum_prf(ref, te.drum_ground_truth(compiled), classes=False)[2] >= 0.8
 
 
+HATS_FAST = """tempo 170
+time 4/4
+instrument d = kit
+pattern h { repeat 16 { hit [kick, hihat] : 1/4
+ hit hihat : 1/4
+ hit [snare, hihat] : 1/4
+ hit hihat : 1/4 } }
+play d h at bar 1
+"""
+
+
+def test_fast_16th_hihats_survive_the_duplicate_drop():
+    # 16ths at 170 bpm are 88 ms apart, inside DRUM_DUP_GAP (0.1 s): once
+    # the tempo is known the hits are found again with a gap under a 16th
+    res, yk = _synth(HATS_FAST)
+    ref = [r for r in te.drum_ground_truth(res) if r[1] == "hihat"]
+    plain = [h for h in tp.detect_drums(yk, SR) if h.piece in ("hihat", "openhat")]
+    assert len(plain) < 0.9 * len(ref), (len(plain), len(ref))   # the plain 0.1 s gap drops some
+    tr = tp.transcribe_stems({"drums": (yk, SR)}, method="cqt", tempo_bpm=170)
+    hats = [h for h in tr.drums_sec() if h[1] in ("hihat", "openhat")]
+    assert len(hats) >= 0.9 * len(ref), (len(hats), len(ref))
+
+
+def test_drop_near_duplicates_uses_the_given_gap():
+    hits = [[0.0, "hihat", 1.0, 0, 2], [0.09, "hihat", 0.9, 8, 2], [0.09, "kick", 0.5, 8, 0]]
+    assert len(tp._drop_near_duplicates([list(h) for h in hits], 0.1)) == 2
+    assert len(tp._drop_near_duplicates([list(h) for h in hits], 0.07)) == 3
+
+
 def test_percussive_share_kit_vs_pitched():
     _rk, yk = _synth(KIT)
     _rm, ym = _synth(KEYS)
@@ -225,3 +254,20 @@ def test_transcribe_stems_kit_left_in_other_falls_back_to_the_mix(monkeypatch):
     assert "instrument drums = kit" in tr.to_tune("v2")
     monkeypatch.setattr(tp, "DRUM_FALLBACK", False)
     assert not tp.transcribe_stems(stems, method="cqt", tempo_bpm=100).drums
+
+
+def test_mix_fallback_masks_pitched_parts():
+    """Drums read from a full synth mix (the stems fallback): strums, pad
+    and lead read as hihats and kicks unless the pitched parts are masked
+    out (DRUM_FALLBACK_HPSS) and the thresholds raised (DRUM_FALLBACK_THRESH)."""
+    with open(os.path.join(ROOT, "examples", "eval", "g4_full_band.tune")) as f:
+        res, y = _synth(f.read())
+    ref = te.drum_ground_truth(res)
+
+    def f1(**kw):
+        est = [(h.onset, h.piece) for h in tp.detect_drums(y, SR, **kw)]
+        return te.drum_prf(ref, est)[2]
+
+    plain = f1()
+    masked = f1(percussive=True, thresh_scale=tp.DRUM_FALLBACK_THRESH)
+    assert masked >= plain + 0.1, (plain, masked)

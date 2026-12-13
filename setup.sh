@@ -17,6 +17,8 @@ if [ "${MLIR_TOOLS:-1}" = "1" ]; then
     || echo "WARNING: llvm-21/mlir-21-tools not in your apt sources; MLIR backend tests will be skipped (see docs/development/BUILD.md)."
 fi
 
+python3 -c 'import sys; sys.exit(sys.version_info < (3, 11))' \
+  || { echo "error: Python 3.11 or newer is required (math.exp2)"; exit 1; }
 python3 -m venv .venv
 .venv/bin/pip install --upgrade pip
 .venv/bin/pip install -r requirements-dev.txt   # includes requirements.txt + pytest

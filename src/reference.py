@@ -10,6 +10,8 @@ No cleverness here on purpose: straightforward per-sample loops via
 numpy vectorized ops, one waveform at a time, summed into a buffer.
 """
 
+import math
+
 import numpy as np
 
 from indian_kit import INDIAN_KIT, kit_recipe, kit_seed
@@ -17,6 +19,14 @@ import mixing
 
 SAMPLE_RATE = 44100
 WAVEFORMS = ("sine", "square", "saw", "triangle", "pulse", "noise")
+
+
+def _libm(fn, x: np.ndarray) -> np.ndarray:
+    """fn (a math-module function) applied elementwise. math calls the C
+    library like the C++ (std::tanh, std::exp2) and MLIR (--convert-math-to-libm)
+    backends do; numpy's own SIMD tanh and exp2 differ from libm in the last
+    bit for some inputs, which made the backends agree only by rounding luck."""
+    return np.fromiter(map(fn, x.ravel().tolist()), dtype=np.float64, count=x.size).reshape(x.shape)
 
 
 def _hash_u32(x: np.ndarray) -> np.ndarray:
@@ -143,10 +153,10 @@ def apply_distortion(buffer: np.ndarray, drive: float) -> np.ndarray:
     dependency between samples)."""
     if drive <= 0 or len(buffer) == 0:
         return buffer
-    norm = np.tanh(drive)
+    norm = math.tanh(drive)
     if norm < 1e-9:
         return buffer
-    return np.tanh(drive * buffer) / norm
+    return _libm(math.tanh, drive * buffer) / norm
 
 
 def apply_tremolo(buffer: np.ndarray, rate_hz: float, depth: float, sample_rate: int = SAMPLE_RATE) -> np.ndarray:
@@ -167,20 +177,153 @@ def _noise(n: int, seed: int) -> np.ndarray:
     return (_hash_u32(idx).astype(np.float64) / 4294967295.0) * 2.0 - 1.0
 
 
+# The reverb FFT is the same algorithm, in the same operation order, as the
+# C++ (codegen.fx_reverb) and MLIR (@apply_reverb) backends, so all three give
+# bit-identical doubles by construction rather than by rounding luck:
+#   - twiddles cos/-sin of (2*pi*k)/n from the C library (math.cos/math.sin,
+#     which call libm like std::cos and the MLIR math.cos lowering);
+#   - forward: radix-2 decimation in frequency, natural order in,
+#     bit-reversed order out, butterfly a' = u + v, b' = (u - v) * w;
+#   - spectra multiplied in bit-reversed order, (a*c - b*d, a*d + b*c);
+#   - inverse: radix-2 decimation in time with conjugate twiddles,
+#     bit-reversed order in, natural order out, then times 1/n;
+#   - the IR energy is summed left to right (np.cumsum, not np.sum's
+#     pairwise sum) and the envelope uses math.exp.
+# numpy.fft (pocketfft) uses other factorizations and summation orders, so its
+# result differs from the backends in the last bits.
+_TWIDDLES = {}
+
+
+def _twiddles(n: int):
+    """(cos, -sin) of (2*pi*k)/n for k < n/2, cached for the last few sizes."""
+    tw = _TWIDDLES.get(n)
+    if tw is None:
+        ang = (6.283185307179586 * np.arange(n // 2, dtype=np.float64)) / float(n)
+        tw = (np.array([math.cos(a) for a in ang.tolist()]),
+              -np.array([math.sin(a) for a in ang.tolist()]))
+        if len(_TWIDDLES) >= 4:
+            _TWIDDLES.clear()
+        _TWIDDLES[n] = tw
+    return tw
+
+
+def _dif_butterflies(ur, vr, ui, vi, w_r, w_i, t1, t2, t3):
+    """a' = u + v, b' = ((u-v).re*w.re - (u-v).im*w.im,
+    (u-v).re*w.im + (u-v).im*w.re), in place, as the C++ dif_stage."""
+    dr = np.subtract(ur, vr, out=t1)
+    di = np.subtract(ui, vi, out=t2)
+    np.add(ur, vr, out=ur)
+    np.add(ui, vi, out=ui)
+    np.multiply(dr, w_r, out=vr)
+    np.multiply(di, w_i, out=t3)
+    np.subtract(vr, t3, out=vr)
+    np.multiply(dr, w_i, out=vi)
+    np.multiply(di, w_r, out=t3)
+    np.add(vi, t3, out=vi)
+
+
+def _dit_butterflies(ur, xr, ui, xi, w_r, w_i, t1, t2, t3):
+    """v = (x.re*w.re + x.im*w.im, x.im*w.re - x.re*w.im), a' = u + v,
+    b' = u - v, in place, as the C++ dit_stage."""
+    vr = np.multiply(xr, w_r, out=t1)
+    vi = np.multiply(xi, w_r, out=t2)
+    np.multiply(xi, w_i, out=t3)
+    np.add(vr, t3, out=vr)
+    np.multiply(xr, w_i, out=t3)
+    np.subtract(vi, t3, out=vi)
+    np.subtract(ur, vr, out=xr)
+    np.subtract(ui, vi, out=xi)
+    np.add(ur, vr, out=ur)
+    np.add(ui, vi, out=ui)
+
+
+_FFT_BLOCK = 1 << 14  # stages with a span up to this run block by block
+
+
+def _stage_list(re, im, spans, butterflies, wr, wi, buf, n):
+    for span in spans:
+        half = span >> 1
+        r = re.reshape(-1, span)
+        i = im.reshape(-1, span)
+        w_r = wr[::n // span]
+        w_i = wi[::n // span]
+        if half >= 64:
+            m = len(re) // 2
+            t1, t2, t3 = (b[:m].reshape(-1, half) for b in buf)
+            butterflies(r[:, :half], r[:, half:], i[:, :half], i[:, half:], w_r, w_i, t1, t2, t3)
+        else:
+            m = len(re) // span
+            t1, t2, t3 = buf[0, :m], buf[1, :m], buf[2, :m]
+            for j in range(half):
+                butterflies(r[:, j], r[:, half + j], i[:, j], i[:, half + j],
+                            w_r[j], w_i[j], t1, t2, t3)
+
+
+def _fft_stages(re: np.ndarray, im: np.ndarray, spans, butterflies) -> None:
+    """Runs one radix-2 stage per span over re/im in place. A stage is
+    whole-array numpy ops on (blocks, half) views, so every element sees the
+    same IEEE double ops as the C++ loop; with a short half the views are
+    taken one column at a time instead (long strided rows are much faster
+    in numpy than many short ones; the arithmetic is the same). A stage
+    whose span fits in _FFT_BLOCK only mixes values inside one aligned
+    block, so those stages run block by block while the block is in cache;
+    the order of independent butterflies does not change any result."""
+    n = len(re)
+    wr, wi = _twiddles(n)
+    buf = np.empty((3, n // 2))
+    big = [s for s in spans if s > _FFT_BLOCK]
+    small = [s for s in spans if s <= _FFT_BLOCK]
+    first_big = bool(spans) and spans[0] > _FFT_BLOCK
+    if first_big:
+        _stage_list(re, im, big, butterflies, wr, wi, buf, n)
+    if small:
+        b = min(n, _FFT_BLOCK)
+        for c in range(0, n, b):
+            _stage_list(re[c:c + b], im[c:c + b], small, butterflies, wr, wi, buf, n)
+    if not first_big:
+        _stage_list(re, im, big, butterflies, wr, wi, buf, n)
+
+
+def _fft_dif(re: np.ndarray, im: np.ndarray) -> None:
+    """In-place forward FFT (e^{-2 pi i k t / n}): radix-2 decimation in
+    frequency, natural order in, bit-reversed order out."""
+    n = len(re)
+    _fft_stages(re, im, [n >> s for s in range(n.bit_length() - 1)], _dif_butterflies)
+
+
+def _ifft_dit(re: np.ndarray, im: np.ndarray) -> None:
+    """In-place unscaled inverse FFT: radix-2 decimation in time with
+    conjugate twiddles, bit-reversed order in, natural order out."""
+    n = len(re)
+    _fft_stages(re, im, [2 << s for s in range(n.bit_length() - 1)], _dit_butterflies)
+
+
 def apply_reverb(buffer: np.ndarray, decay_sec: float, mix: float, sample_rate: int = SAMPLE_RATE) -> np.ndarray:
     """Convolution reverb: y = (1-mix)*dry + mix*(dry * IR). The impulse
     response is deterministic hash noise under an exponential envelope that
-    falls 60 dB over decay_sec, scaled to unit energy. FFT convolution
-    (numpy.fft.rfft); the buffer grows by decay_sec so the tail rings out."""
+    falls 60 dB over decay_sec, scaled to unit energy. FFT convolution with
+    the radix-2 FFT above; the buffer grows by decay_sec so the tail rings out."""
     n_ir = int(round(decay_sec * sample_rate))
     if n_ir <= 0 or len(buffer) == 0:
         return buffer
     t = np.arange(n_ir, dtype=np.float64) / sample_rate
-    ir = _noise(n_ir, 0x5EED) * np.exp(-6.907755278982137 * t / decay_sec)
-    ir = ir / np.sqrt(np.sum(ir * ir))
+    env = np.array([math.exp(a) for a in (-6.907755278982137 * t / decay_sec).tolist()])
+    ir = _noise(n_ir, 0x5EED) * env
+    ir = ir / np.sqrt(np.cumsum(ir * ir)[-1])
     out_len = len(buffer) + n_ir
     nfft = 1 << (out_len - 1).bit_length()
-    wet = np.fft.irfft(np.fft.rfft(buffer, nfft) * np.fft.rfft(ir, nfft), nfft)[:out_len]
+    xr = np.zeros(nfft)
+    xr[:len(buffer)] = buffer
+    xi = np.zeros(nfft)
+    hr = np.zeros(nfft)
+    hr[:n_ir] = ir
+    hi = np.zeros(nfft)
+    _fft_dif(xr, xi)
+    _fft_dif(hr, hi)
+    yr = xr * hr - xi * hi
+    yi = xr * hi + xi * hr
+    _ifft_dit(yr, yi)
+    wet = yr[:out_len] * (1.0 / nfft)
     dry = np.zeros(out_len, dtype=np.float64)
     dry[:len(buffer)] = buffer
     return (1.0 - mix) * dry + mix * wet
@@ -370,7 +513,7 @@ def mod_phase(ev, n: int, sample_rate: int, slide_from=None) -> np.ndarray:
         base = slide_from + (ev.freq_hz - slide_from) * u
     else:
         base = np.full(n, ev.freq_hz)
-    freq = base * np.exp2(semis / 12.0)
+    freq = base * _libm(math.exp2, semis / 12.0)
     raw = np.empty(n, dtype=np.float64)
     raw[0] = 0.0
     raw[1:] = np.cumsum(freq[:-1] / sample_rate)

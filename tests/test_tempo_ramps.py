@@ -366,7 +366,7 @@ def test_mlir_matches_reference(tmp_path):
     mlir_path = str(tmp_path / "mlir.wav")
     ref.write_wav(py_path, ref.render_program(res))
     compile_and_run_mlir(res, mlir_path)
-    assert diff_max(py_path, mlir_path) <= 3
+    assert diff_max(py_path, mlir_path) == 0
 
 
 def test_feature_example_compiles():

@@ -61,7 +61,15 @@ from pitch import (pitch_to_freq, pitch_to_midi, midi_to_freq, freq_to_midi,
 VALID_WAVEFORMS = {"sine", "square", "saw", "triangle", "pulse", "noise", "kit"}
 EFFECT_ARITY = {"lowpass": 1, "delay": 2, "highpass": 1, "distortion": 1, "tremolo": 2,
                 "reverb": 2}
+MAX_EFFECT_TAIL_SEC = 30.0  # longest reverb decay or delay time
+EFFECT_SAMPLE_RATE = mixing.SAMPLE_RATE  # delay and reverb lengths round to samples
+EFFECT_CUTOFF_HZ = (10.0, 20000.0)       # lowpass/highpass cutoff, as for eq
+MAX_DISTORTION_DRIVE = 100.0             # tanh(drive) is 1.0 long before this
+MAX_TREMOLO_RATE_HZ = 100.0
+TEMPO_RANGE_BPM = (1.0, 2400.0)          # 2400 bpm = 40 beats a second
+MAX_VELOCITY = 10.0                       # per @ value: +20 dB over full volume
 DEFAULT_STRUM_DELAY_SEC = 0.02
+_MAX_EXACT = Fraction(10) ** 300   # beyond this a duration no longer fits a float
 
 # Every word SemanticResult.features may hold (backends gate on these).
 FEATURE_NAMES = frozenset({
@@ -851,8 +859,19 @@ class Analyzer:
     # -- expression evaluation (constant folding) --
 
     def _eval(self, node) -> float:
+        v = self._eval_node(node)
+        # a huge literal or a product that overflows would turn into inf
+        # (and inf * 0 into NaN) in every backend: reject it here
+        if not math.isfinite(v):
+            raise SemanticError("number is too large", getattr(node, "line", None))
+        return v
+
+    def _eval_node(self, node) -> float:
         if isinstance(node, Num):
-            return float(node.value)
+            try:
+                return float(node.value)
+            except OverflowError:
+                raise SemanticError("number is too large", node.line)
         if isinstance(node, Ident):
             if node.name not in self.let_vars:
                 raise SemanticError(f"undefined variable {node.name!r}", node.line)
@@ -881,6 +900,12 @@ class Analyzer:
     def _evalq(self, node) -> Fraction:
         """Exact twin of _eval for durations and positions: a float literal
         becomes the decimal it was written as (0.1 -> 1/10)."""
+        v = self._evalq_node(node)
+        if abs(v) > _MAX_EXACT:
+            raise SemanticError("number is too large", getattr(node, "line", None))
+        return v
+
+    def _evalq_node(self, node) -> Fraction:
         if isinstance(node, Num):
             v = node.value
             return Fraction(v) if isinstance(v, int) else Fraction(repr(v))
@@ -987,17 +1012,56 @@ class Analyzer:
             )
         expected = EFFECT_ARITY[name]
         if len(args) != expected:
+            hint = ""
+            if len(args) < expected and any(isinstance(a, BinOp) and a.op == "-"
+                                            for a in args):
+                # `delay 0.3 -0.5` reads as the one argument 0.3 - 0.5
+                hint = " (put a negative argument in parentheses, e.g. (-0.5))"
             raise SemanticError(
                 f"effect {name!r} expects {expected} argument(s), "
-                f"got {len(args)}", line,
+                f"got {len(args)}{hint}", line,
             )
         values = [self._eval(a) for a in args]
+        # Every check is written so that a NaN fails it too.
+        if name in ("lowpass", "highpass"):
+            lo, hi = EFFECT_CUTOFF_HZ
+            if not lo <= values[0] <= hi:
+                raise SemanticError(
+                    f"{name} cutoff must be between {lo:g} and {hi:g} Hz", line)
+        if name == "distortion":
+            if not 0.0 < values[0] <= MAX_DISTORTION_DRIVE:
+                raise SemanticError(
+                    f"distortion drive must be above 0 and at most {MAX_DISTORTION_DRIVE:g}",
+                    line)
+        if name == "tremolo":
+            if not 0.0 < values[0] <= MAX_TREMOLO_RATE_HZ:
+                raise SemanticError(
+                    f"tremolo rate must be above 0 and at most {MAX_TREMOLO_RATE_HZ:g} Hz",
+                    line)
+            if not 0.0 < values[1] <= 1.0:
+                raise SemanticError("tremolo depth must be above 0 and at most 1", line)
+        if name in ("reverb", "delay"):
+            what = "reverb decay" if name == "reverb" else "delay time"
+            # the backends round the length to whole samples: under half a
+            # sample it rounds to 0 and the effect would silently do nothing
+            if not values[0] > 0 or round(values[0] * EFFECT_SAMPLE_RATE) < 1:
+                raise SemanticError(
+                    f"{what} must be positive and at least one sample "
+                    f"(1/{EFFECT_SAMPLE_RATE} s)", line)
+            # the tail adds the decay (reverb) or 4 delay times (delay) to
+            # the buffer: keep it bounded
+            if values[0] > MAX_EFFECT_TAIL_SEC:
+                raise SemanticError(
+                    f"{what} must be at most {MAX_EFFECT_TAIL_SEC:g} seconds", line)
         if name == "reverb":
-            if values[0] <= 0:
-                raise SemanticError("reverb decay must be positive (seconds)", line)
             if not 0.0 <= values[1] <= 1.0:
                 raise SemanticError("reverb mix must be between 0 and 1", line)
             self._feature("reverb", line)
+        if name == "delay":
+            # a feedback above 1 in size grows every repeat until the
+            # samples overflow
+            if not -1.0 <= values[1] <= 1.0:
+                raise SemanticError("delay feedback must be between -1 and 1", line)
         return values
 
     def _collect_effect(self, stmt: EffectStmt):
@@ -1010,9 +1074,7 @@ class Analyzer:
     def _collect_decls(self):
         for stmt in self.program.statements:
             if isinstance(stmt, TempoStmt):
-                bpm = self._eval(stmt.bpm)
-                if bpm <= 0:
-                    raise SemanticError("tempo must be positive", stmt.line)
+                bpm = self._check_bpm(self._eval(stmt.bpm), stmt.line)
                 self.tempo_stmts.append((stmt, bpm))
             elif isinstance(stmt, TempoRampStmt):
                 self.tempo_ramps.append(self._ramp_bpms(stmt) + (None,))
@@ -1083,8 +1145,17 @@ class Analyzer:
         if velocity_expr is None:
             return 1.0
         v = self._eval(velocity_expr)
-        if v < 0:
+        if not v >= 0:
             raise SemanticError("velocity must be non-negative", line)
+        if v > MAX_VELOCITY:
+            raise SemanticError(f"velocity must be at most {MAX_VELOCITY:g}, got {v:g}", line)
+        return v
+
+    def _cap_velocity(self, v, line):
+        # nested @ values multiply: the product has the same limit as one @
+        if v > MAX_VELOCITY:
+            raise SemanticError(f"combined velocity {v:g} is over {MAX_VELOCITY:g} "
+                                f"(nested @ values multiply)", line)
         return v
 
     def _dur(self, expr, st: _FlatState, scale, what, line):
@@ -1145,7 +1216,7 @@ class Analyzer:
             if isinstance(stmt, NoteStmt):
                 midi = self._midi(stmt.pitch, transpose)
                 dur = self._dur(stmt.duration, st, scale, "note", stmt.line)
-                vel = self._resolve_velocity(stmt.velocity, stmt.line) * vel_mul
+                vel = self._cap_velocity(self._resolve_velocity(stmt.velocity, stmt.line) * vel_mul, stmt.line)
                 st.pitched_line = st.pitched_line or stmt.line
                 vib = bend = None
                 if stmt.vibrato is not None or stmt.bend is not None:
@@ -1163,7 +1234,7 @@ class Analyzer:
                 st.t += dur
             elif isinstance(stmt, ChordStmt):
                 dur = self._dur(stmt.duration, st, scale, "chord", stmt.line)
-                vel = self._resolve_velocity(stmt.velocity, stmt.line) * vel_mul
+                vel = self._cap_velocity(self._resolve_velocity(stmt.velocity, stmt.line) * vel_mul, stmt.line)
                 midis = [self._midi(p, transpose) for p in stmt.pitches]
                 st.pitched_line = st.pitched_line or stmt.line
                 self._emit_pitched(st, midis, dur, vel, stmt.tie, stmt.line)
@@ -1184,7 +1255,7 @@ class Analyzer:
                     )
                 midi_to = self._midi(stmt.pitch, transpose)
                 dur = self._dur(stmt.duration, st, scale, "slide", stmt.line)
-                vel = self._resolve_velocity(stmt.velocity, stmt.line) * vel_mul
+                vel = self._cap_velocity(self._resolve_velocity(stmt.velocity, stmt.line) * vel_mul, stmt.line)
                 st.pitched_line = st.pitched_line or stmt.line
                 st.events.append(_TEv(st.t, dur, midi_to, None, vel,
                                       slide_from=st.last_midi, line=stmt.line))
@@ -1198,7 +1269,7 @@ class Analyzer:
                     raise SemanticError("strum delay must be non-negative", stmt.line)
                 if scale != 1:
                     delay_sec = delay_sec * float(scale)
-                vel = self._resolve_velocity(stmt.velocity, stmt.line) * vel_mul
+                vel = self._cap_velocity(self._resolve_velocity(stmt.velocity, stmt.line) * vel_mul, stmt.line)
                 st.pitched_line = st.pitched_line or stmt.line
                 for i, p in enumerate(stmt.pitches):
                     midi = self._midi(p, transpose)
@@ -1219,7 +1290,7 @@ class Analyzer:
                         raise SemanticError(f"unknown kit piece {name!r} (expected one of "
                                             f"{', '.join(sorted(KIT_GM_NOTES))})", stmt.line)
                 dur = self._dur(stmt.duration, st, scale, "hit", stmt.line)
-                vel = self._resolve_velocity(stmt.velocity, stmt.line) * vel_mul
+                vel = self._cap_velocity(self._resolve_velocity(stmt.velocity, stmt.line) * vel_mul, stmt.line)
                 st.hit_line = st.hit_line or stmt.line
                 for name in stmt.names:
                     st.events.append(_TEv(st.t, dur, None, name, vel, line=stmt.line))
@@ -1251,7 +1322,7 @@ class Analyzer:
                         self._feature("transpose", stmt.line)
                 vm = vel_mul
                 if stmt.velocity is not None:
-                    vm = vel_mul * self._resolve_velocity(stmt.velocity, stmt.line)
+                    vm = self._cap_velocity(vel_mul * self._resolve_velocity(stmt.velocity, stmt.line), stmt.line)
                 if st.exact:
                     self._feature("use", stmt.line)
                 st.stack.append(stmt.pattern)
@@ -1443,9 +1514,7 @@ class Analyzer:
                     song_entries.extend(entries)
                     cursor += self._section_len(sec, cursor, entries)
             elif isinstance(item, TempoStmt):
-                bpm = self._eval(item.bpm)
-                if bpm <= 0:
-                    raise SemanticError("tempo must be positive", item.line)
+                bpm = self._check_bpm(self._eval(item.bpm), item.line)
                 song_tempos.append((cursor, bpm, item.line))
             elif isinstance(item, TempoRampStmt):
                 self.tempo_ramps.append(self._ramp_bpms(item) + (cursor,))
@@ -1468,13 +1537,20 @@ class Analyzer:
         """(stmt, start bpm or None, end bpm) with both tempos checked."""
         start = None
         if stmt.start is not None:
-            start = self._eval(stmt.start)
-            if start <= 0:
-                raise SemanticError("tempo must be positive", stmt.line)
-        target = self._eval(stmt.target)
-        if target <= 0:
-            raise SemanticError("tempo must be positive", stmt.line)
+            start = self._check_bpm(self._eval(stmt.start), stmt.line)
+        target = self._check_bpm(self._eval(stmt.target), stmt.line)
         return (stmt, start, target)
+
+    @staticmethod
+    def _check_bpm(bpm, line):
+        lo, hi = TEMPO_RANGE_BPM
+        if not bpm > 0:
+            raise SemanticError("tempo must be positive", line)
+        if bpm < lo:
+            raise SemanticError(f"tempo must be at least {lo:g} bpm, got {bpm:g}", line)
+        if bpm > hi:
+            raise SemanticError(f"tempo must be at most {hi:g} bpm, got {bpm:g}", line)
+        return bpm
 
     def _where(self, beat) -> str:
         """A beat position for messages: `bar N` on a bar line, else `beat B`."""
@@ -1630,6 +1706,7 @@ class Analyzer:
                     events.append(NoteEvent(None, pos, dur, waveform))
                     continue
                 vel = te.vel * vel_mul
+                self._cap_velocity(vel, line)
                 if not vel > 0:
                     continue                      # DCE (counted once, in note_events)
                 if te.strum_i:              # the first strum note (0) stays put

@@ -103,7 +103,7 @@ def test_generate_mlir_no_events_still_valid():
     result = analyze(parse(src))
     mlir_text, total_samples, _ = generate_mlir(result)
     assert "func.func @synth_event" in mlir_text
-    assert total_samples == 1
+    assert total_samples == 0  # empty buffer, as reference.render_program
 
 
 # -- full pipeline tests (need mlir-opt/mlir-translate/llc/gcc) --
@@ -128,7 +128,7 @@ def test_each_waveform_matches_python_reference(tmp_path, waveform):
     mlir_path = str(tmp_path / "mlir.wav")
     ref.write_wav(py_path, ref.render_program(result))
     compile_and_run_mlir(result, mlir_path)
-    assert diff_max(py_path, mlir_path) <= 3
+    assert diff_max(py_path, mlir_path) == 0
 
 
 @requires_mlir
@@ -142,7 +142,7 @@ def test_velocity_matches_python_reference(tmp_path):
     mlir_path = str(tmp_path / "mlir.wav")
     ref.write_wav(py_path, ref.render_program(result))
     compile_and_run_mlir(result, mlir_path)
-    assert diff_max(py_path, mlir_path) <= 3
+    assert diff_max(py_path, mlir_path) == 0
 
 
 @requires_mlir
@@ -160,7 +160,7 @@ def test_each_effect_matches_python_reference(tmp_path, effect_line, pattern_src
     mlir_path = str(tmp_path / "mlir.wav")
     ref.write_wav(py_path, ref.render_program(result))
     compile_and_run_mlir(result, mlir_path)
-    assert diff_max(py_path, mlir_path) <= 3
+    assert diff_max(py_path, mlir_path) == 0
 
 
 @requires_mlir
@@ -219,7 +219,70 @@ play hi hiline
     mlir_path = str(tmp_path / "mlir.wav")
     ref.write_wav(py_path, ref.render_program(result))
     compile_and_run_mlir(result, mlir_path)
-    assert diff_max(py_path, mlir_path) <= 5
+    assert diff_max(py_path, mlir_path) == 0
+
+
+@requires_mlir
+@pytest.mark.parametrize("src", [
+    "instrument lead = sine\npattern m { note C4 : 1/4 }\n",
+    "effect delay 0.2 0.3\neffect lowpass 900\ninstrument lead = sine\npattern m { note C4 : 1 }\n",
+    "instrument lead = sine pan 0.5\npattern m { note C4 : 1 }\nmaster pop\n",
+])
+def test_program_without_play_gives_empty_wav_like_reference(tmp_path, src):
+    # no events: the reference returns an empty buffer before any effect or
+    # master stage, mono or (0, 2) stereo
+    result = analyze(parse(src))
+    py_path = str(tmp_path / "py.wav")
+    mlir_path = str(tmp_path / "mlir.wav")
+    ref.write_wav(py_path, ref.render_program(result))
+    compile_and_run_mlir(result, mlir_path)
+    outs = [mlir_path]
+    if shutil.which("g++"):
+        from codegen import generate_cpp
+        (tmp_path / "prog.cpp").write_text(generate_cpp(result))
+        subprocess.run(["g++", "-O2", "-o", str(tmp_path / "prog"), str(tmp_path / "prog.cpp")],
+                       check=True, capture_output=True)
+        subprocess.run([str(tmp_path / "prog"), str(tmp_path / "cpp.wav")], check=True,
+                       capture_output=True)
+        outs.append(str(tmp_path / "cpp.wav"))
+    for out in outs:
+        with wave.open(py_path, "rb") as a, wave.open(out, "rb") as b:
+            assert (a.getnchannels(), a.getnframes()) == (b.getnchannels(), b.getnframes())
+            assert b.getnframes() == 0
+
+
+@requires_mlir
+@pytest.mark.parametrize("effects", [
+    ["effect delay 0.29 0.49", "effect highpass 345"],
+    ["effect lowpass 900", "effect delay 0.15 0.4", "effect tremolo 6 0.5",
+     "effect delay 0.1 0.3", "effect distortion 3"],
+    ["effect delay 0.2 0.35"],
+])
+def test_legacy_delay_matches_reference_and_cpp(tmp_path, effects):
+    # mono, no kit, global effects only: the legacy single-buffer path, where
+    # the C driver runs each delay (it resizes the buffer) and the in-place
+    # effects that follow it run after it, in program order
+    from codegen import generate_cpp
+    src = ("\n".join(effects) + "\ninstrument lead = saw envelope 0.01 0.1 gain 0.5\n"
+           "pattern m {\n  note D3 : 1/3 @ 0.53\n  note A4 : 1/2\n  chord [C4, E4, G4] : 1\n}\n"
+           "play lead m\n")
+    result = analyze(parse(src))
+    assert not result.stereo and not any(i.effects or i.is_drums
+                                         for i in result.instrument_info.values())
+    py_path = str(tmp_path / "py.wav")
+    mlir_path = str(tmp_path / "mlir.wav")
+    ref.write_wav(py_path, ref.render_program(result))
+    compile_and_run_mlir(result, mlir_path)
+    assert diff_max(py_path, mlir_path) == 0
+    if shutil.which("g++"):
+        cpp_path = tmp_path / "prog.cpp"
+        cpp_path.write_text(generate_cpp(result))
+        exe = tmp_path / "prog"
+        subprocess.run(["g++", "-O3", "-march=native", "-ffast-math", "-flto", "-funroll-loops",
+                        "-o", str(exe), str(cpp_path)], check=True, capture_output=True)
+        cpp_wav = str(tmp_path / "cpp.wav")
+        subprocess.run([str(exe), cpp_wav], check=True, capture_output=True)
+        assert diff_max(py_path, cpp_wav) == 0
 
 
 @requires_mlir

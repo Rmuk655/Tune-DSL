@@ -87,6 +87,20 @@ vectorizes with 32-byte (AVX2) vectors for every waveform, the sine
 loop through `_ZGVdN4v_sin`. Output matches the Python backend at
 0 LSB on every bundled example, with or without `-ffast-math`.
 
+**Update (2026-12-12).** Parity is now checked on the float64 output
+before the normalize (bit for bit, not only at int16), and that check
+found three last-bit sources. (1) libmvec's SIMD `sin` and `tanh`
+differ from scalar libm by about 1 ulp, so the generated C++ now does
+`#undef __FAST_MATH__` before its includes: glibc no longer declares
+the SIMD variants and every `sin`/`tanh` is the scalar libm call. The
+sine note loop no longer vectorizes; a 52 s, 4-voice sine benchmark
+went from 0.04 s to 0.12 s. (2) crtfastmath turns on FTZ/DAZ under
+`-ffast-math`; `main` clears both MXCSR bits so subnormals behave as
+in the reference and MLIR. (3) numpy's SIMD `np.tanh` and `np.exp2`
+differ from libm (15543 of 200k random `tanh` inputs, 232 of 200k
+`exp2`), so the reference computes distortion and the vibrato/bend
+frequency with `math.tanh`/`math.exp2` element by element.
+
 ---
 
 ## ARCH-003 — `std::fmod` avoided for phase wrapping
@@ -360,9 +374,10 @@ quietly different (ARCH-004).
 **Consequences.** Every v1 example renders the same samples as before
 (checked against pre-change WAVs). ARCH-005 is superseded for `tracks`:
 each track uses its own instrument, while the legacy `note_events` view
-keeps the ARCH-005 behaviour. The C++ backend embeds frequencies as
-`float`, so long high notes can drift a few LSB from the reference; the
-parity tests keep to the existing `<= 3` budget.
+keeps the ARCH-005 behaviour. The C++ backend first embedded
+frequencies as `float`, so long high notes drifted a few LSB from the
+reference; it now embeds exact doubles and every parity test requires
+0 LSB (see the updates below).
 
 **Update (2026-12-11).** Point 3 is superseded: the C++ and MLIR
 backends now render `pan`/stereo (and accept `--stereo`), `kit`/`hit`
@@ -378,19 +393,24 @@ renderer, not a synth backend). How:
   per-track effects, equal-power pan `L = cos((p+1)*pi/4)`,
   `R = sin((p+1)*pi/4)`, sum, master effects, normalize to 0.95, int16,
   stereo WAV; `reverb` is a radix-2 FFT convolution in the generated
-  code). Measured 0 LSB difference from Python on every v2 feature
+  code; since 2026-12-12 all three backends run the same FFT: forward
+  decimation in frequency, spectra multiplied in bit-reversed order,
+  inverse decimation in time with conjugate twiddles, twiddles from
+  libm `cos`/`sin`, the IR energy summed sequentially, so the reverb is
+  bit-identical by construction, not by rounding luck). Measured 0 LSB difference from Python on every v2 feature
   test, `examples/features`, `examples/eval` and
   `examples/songs/kangal_irandal_full.tune` (C++ 1.33 s vs Python
   4.82 s). Other programs keep the original vectorized single-buffer
   template unchanged, with its known 1-sample `-ffast-math` edge flips.
-- MLIR: the same split. Legacy programs keep the old path (at most
-  1 LSB from the reference, including `slide`/`envelope`); the rest
+- MLIR: the same split. Legacy programs keep the old path (0 LSB from
+  the reference since its driver quantizes as the reference does, see
+  ARCH-016; including `slide`/`envelope`); the rest
   take a stem path where `@run_program` does everything, including
   delay and FFT reverb (separate re/im memrefs), in standard dialects.
   Bit-exact (0 LSB) on the stem-path tests including kangal (MLIR
   5.69 s including compile).
-- Tests: `tests/test_cpp_v2_parity.py` (1 LSB tolerance) and
-  `tests/test_mlir_v2_parity.py` (3 LSB tolerance).
+- Tests: `tests/test_cpp_v2_parity.py` and
+  `tests/test_mlir_v2_parity.py`, both at 0 LSB tolerance.
 
 **Update (2026-12-11).** The C++ split is gone: every program uses the
 renderer above, now `generate_cpp` itself (`uses_full_renderer` and
@@ -402,7 +422,7 @@ empty WAV as the reference does. Timing on this machine: kangal C++
 vs Python 73 ms (both already used the renderer, so unchanged);
 `g2_melody_bass.tune` C++ 8.1 ms before vs 9.9 ms after (Python
 26 ms). All C++ parity tests (`tests/test_codegen.py`, including every
-bundled example, and `tests/test_cpp_v2_parity.py`) use a 1 LSB
+bundled example, and `tests/test_cpp_v2_parity.py`) use a 0 LSB
 tolerance. The MLIR split is unchanged.
 
 ---
@@ -429,8 +449,9 @@ scheduler versus (d) once in the semantic stage.
    wrapped with `x - floor(x)`, so phase is the integral of frequency
    and has no jumps. `reference.mod_phase`, the C++ `synth_mod`
    kernel and the MLIR `@mod_phase` function follow the same order of
-   operations; `exp2` and `sin` match libm bit for bit in the test
-   environment.
+   operations; the reference calls `math.exp2` per element (numpy's
+   SIMD `exp2` can differ from libm in the last bit) and `sin` matches
+   libm bit for bit in the test environment.
 2. Only notes with vibrato or a bend take the new path. The C++ event
    table gains a trailing `mod` column (-1 when unused) and the `Mod`
    and `Pt` tables are empty for legacy programs. MLIR adds
@@ -444,8 +465,8 @@ scheduler versus (d) once in the semantic stage.
    with an RPN 0 bend range per channel (at least 2 semitones); the
    SoundFont renderer sends the same values to `pitchbend`.
 
-**Rationale.** A single model keeps parity at 0 LSB on C++ and within
-3 LSB on MLIR without per-backend tuning. Humanize in semantic makes
+**Rationale.** A single model keeps parity at 0 LSB on both C++ and
+MLIR without per-backend tuning. Humanize in semantic makes
 the jitter deterministic and identical everywhere for free.
 
 **Affected modules.** `parser.py`, `ast_nodes.py`, `semantic.py`,
@@ -515,7 +536,7 @@ paths lose the tuning. Each distinct tune adds a voice per stroke used
 dynamics, and a loudness that depended on the arrangement (about
 -13 LUFS for the Kangal Irandal arrangement, against -9 to -11 LUFS for
 commercial pop). The fix must keep the three backends in step (C++
-0 LSB, MLIR within 3 LSB) and leave every existing program
+and MLIR at 0 LSB) and leave every existing program
 bit-identical.
 
 **Options.** (a) Effects in the existing `effect` chain (one positional
@@ -598,7 +619,7 @@ reverb per track, each in its own room. The `pop` master reached
 for loud commercial pop; pushing its loudness target to -9 made the
 limiter do 9.7 dB of gain reduction. The Python master also took about
 30 s, 28 s of it in the true-peak detector. Constraints as in ARCH-014:
-C++ 0 LSB, MLIR within 3 LSB, existing programs bit-identical, true
+C++ and MLIR 0 LSB, existing programs bit-identical, true
 peak at or under the ceiling.
 
 **Options.** For automation: (a) per-sample curves evaluated by each
@@ -680,7 +701,7 @@ accelerando or a closing ritardando had to be faked with many small
 `tempo ... at` lines. A ramp needs a time formula that every backend
 shares, positions in bars and beats (notes, `play ... at`, sections,
 automation, fades) that follow it, a MIDI form, and no change at all
-for programs without ramps (C++ 0 LSB, MLIR within 3 LSB, existing
+for programs without ramps (C++ and MLIR 0 LSB, existing
 renders bit-identical).
 
 **Options.** For the curve: (a) tempo linear in beats; (b) tempo
@@ -747,7 +768,13 @@ rather than drifting as a sampled instantaneous tempo would.
 v3 candidate. A DAW reading the MIDI sees a 1/16-note staircase rather
 than a smooth ramp (inaudible at that step size). The legacy
 `note_events` view still uses the beat-0 tempo, as it did for step
-changes. Measured on the test programs: C++ 0 LSB, MLIR 0 to 1 LSB.
+changes. Measured on the test programs: C++ 0 LSB, MLIR 0 LSB. The
+earlier 1 LSB MLIR gap was not ramp timing: the MLIR legacy
+single-buffer driver (mono, no kit, no per-instrument effects) scaled
+by `0.95 / peak` and rounded with `lround` in double, while
+`reference.py` computes `x / peak * 0.95`, casts to float32 and
+truncates. The driver now quantizes as the reference and the stem path
+do, so every MLIR parity program and bundled example measures 0 LSB.
 Tests: `tests/test_tempo_ramps.py`.
 
 ## ARCH-017 — Recorded tabla in the SoundFont renderer: CC-BY samples outside the repo, mixed into the kit's stem
@@ -771,26 +798,95 @@ one fixed take; (b) a seeded random take; (c) a fixed round robin.
 classes, downloaded by `setup.sh` (md5-checked, gitignored
 `samples/tabla_deolekar/`, ATTRIBUTION.txt). Entry (b): `sf2_render`
 leaves the seven tabla strokes out of the note schedule and adds the
-voices from `src/tabla_samples.py` (`velocity * gain/max gain * 0.25`,
-tinysoundfont's pan law) into the same stem, so effects, mixing, sends
-and the master chain apply unchanged. Takes (c): the three takes nearest
-the class medoid, used in turn per stroke in time order.
+voices from `src/tabla_samples.py` (`vel/127 * gain/max gain * 0.32`,
+with vel the MIDI velocity the GM notes get, which tinysoundfont plays
+linearly; 0.32 matches the GM hand drums' K-weighted loudness; panned
+with tinysoundfont's exact CC10 law) into the same stem, so effects,
+mixing, sends and the master chain apply unchanged. Takes (c), as
+velocity layers: each class keeps one recording session at every tune
+(the two sessions differ by 7-13 dB and in dayan tuning; the usable
+session with the most takes, so the timbre does not jump with the
+tune), drops clipped takes (Na and Di 06-12) and takes where another
+200-400 Hz mode beats the ring by under 3 dB (Tin 1, 4, 10, 11, 12;
+Dh 10), and orders the rest soft to hard by strike strength (RMS of
+the first 10 ms plus RMS of the first 50 ms, both as z-scores;
+spectral hardness measures disagree with loudness between sessions,
+rank correlation -1.0 to +0.7). Velocity picks one of three
+overlapping windows of three takes; hits round-robin inside the
+window in time order, and a gain trim of at most 3 dB pulls each take
+toward the pool's median level (K-weighted energy over the first
+0.4 s, the window the level match uses; on the earlier 50 ms RMS,
+Tin's soft band came out 2.0-2.2 dB loud at A3-A4, now every band is
+within 0.15 dB of the hard band; the level is measured on the take as
+it plays, unfaded and with its ring continued, so a file that stops
+early does not read low). A `ka` hit chokes the bayan part of
+earlier ringing `ge`, `dha` and `dhin` hits on the same instrument
+below 0.8 x the dayan tune (Ka's own low band falls 20 dB in 57 ms; a
+smooth gain from 1, so no click). The melodic GM presets get the SF2
+default velocity-to-cutoff modulator that tinysoundfont lacks, as 16
+velocity layers written into their instruments before loading (soft
+notes darker: energy above 4 kHz at velocity 32, piano -2.8 to
+-23.1 dB, guitar -6.5 to -25.0 dB, lead -8.8 to -28.0 dB vs velocity
+127); drum-kit instruments are untouched. Same program, same output.
 
 1. Mapping by spectra (energy bands, decay, peaks; SOUNDFONT.md 4.2):
    na = Na, tin = Tin, tun = Di (the dataset's Tu is a short 774 Hz
    stroke), ge = Ge, ka = Ka, dha = Da (Na rim + bayan), dhin = Dh
-   (open ring + bayan). The mridangam strokes keep their GM notes.
-2. Pitch: the recordings ring at about 307 Hz (not the record's C#4),
-   with per-class values for Di, Dh and Tin; a stroke is resampled by
-   `tune / ring` in one band-limited FFT resample, so `tune` C#4 rings at
-   C#4 (tested within 2 %).
-3. `TUNE_TABLA_SAMPLES=0` or `render_sf2(..., tabla_samples_on=False)`
-   keeps the GM notes; missing samples print one line and keep them.
+   (open ring + bayan).
+2. Pitch: each take's own ring is measured (Tin, Di, Dh: the peak in
+   270-320 Hz; Na, Da: the 600-900 Hz rim mode over 2.63, the ratio
+   measured in both sessions) and the take is resampled by
+   `tune / ring` in one band-limited FFT resample. Tin used to ring at
+   its 324-328 Hz mode on some takes (up to +105 cents). The ring drifts
+   over a hit, so the built voice's ring (50-350 ms) is measured and the
+   shift corrected once: every take of tin, tun, dhin and the na/dha
+   rim now lands within 1.1 cents of the tune from A3 to A4 (tin was
+   10 cents off at C4, -20 to +108 at A3; the na rim +21 cents).
+3. Decay: every file stops mid-ring (13-44 dB below its peak), so the
+   ring is first continued with decaying partials fitted to the last
+   100 ms plus noise shaped like what the partials leave over, matched
+   in level to the file's last 30 ms (`extend_tail`), after a 30 Hz
+   high-pass removes recording rumble; with partials only, Ka's level
+   stepped down 2.6-5.2 dB at the junction and Na's 1.5-3.5 dB, now
+   both are within the measure's own scatter (Ka mean +0.6, Na -0.7
+   dB). Above a 1 semitone shift the resample also scales the decay
+   rate; `fix_decay` maps the envelope (not one fitted slope, which
+   missed tin's two-stage decay) back to the take's as if shifted by
+   1 semitone, then the voice is cut where it reaches -60 dB (before,
+   A4 voices were cut 33-44 dB down and A3 voices rang 0.85 s past
+   -60 dB). Fitted T20 of the hard band vs the recording: 0.92-1.07
+   for all seven strokes at A3, C4, C#4, D4 and A4 (tin at A3 was
+   0.77); vs the expected 1-semitone decay, 0.946-1.017. Tin's 1.06x
+   mode is the dayan's (it scales with the ring in every open class)
+   and is kept; a per-band decay mapping for it was tried and dropped
+   (SOUNDFONT.md 4.2), a band-pass split was not built (one narrow
+   enough to separate it rings as long as the mode), and an offline
+   matrix-pencil pole split was built and dropped: the re-inserted mode
+   decays as expected, but weaker modes beside it keep the voice's
+   measured mode life unchanged (SOUNDFONT.md 5).
+4. Mridangam: no recorded set is used. The sf2 renderer plays tha, nam,
+   dheem and chapu with the kit's own synth voices (`reference.kit_voice`,
+   same tune) at `MRIDANGAM_LEVEL` 0.37 (matched like the tabla level),
+   since their GM notes (tom, timbale, agogo bell) are further off in
+   spectrum and decay; thom keeps its GM floor tom: with no mridangam
+   recording to compare against, a synthesized open bass stroke could
+   not be shown closer to the real one (SOUNDFONT.md 4.3).
+5. `TUNE_TABLA_SAMPLES=0` or `render_sf2(..., tabla_samples_on=False)`
+   keeps the GM tabla notes; missing samples print one line and keep
+   them. `TUNE_MRIDANGAM_SYNTH=0` or `mridangam_synth_on=False` keeps
+   the GM mridangam notes.
 
-**Consequences.** sf2 renders of programs with tabla strokes change
-(`examples/features/tabla.tune`, `examples/songs/kangal_irandal_full.tune`);
+**Consequences.** sf2 renders of programs with tabla or mridangam
+strokes change (`examples/features/tabla.tune`,
+`examples/songs/kangal_irandal_full.tune`; no example uses mridangam);
 every other sf2 render and every synth-backend render is bit-identical
 (all examples hashed on the four renderers before and after). The MIDI
-export is unchanged. The tape-speed shift ties the decay to the tune,
-and with one player and three takes per stroke there are no velocity
-layers. Tests: `tests/test_tabla_samples.py`.
+export is unchanged. The layers come from one player, so soft and hard
+takes differ less than a real dynamic range; the bands' loudness rises
+with velocity in every class. Voices last up to about 3.1 s (the
+continued ring, down to -60 dB), and the ring past each file's end is
+a model. One session per class means a larger shift for the other
+session's tuning (up to 1.5 semitones from A3 to A4), measured as no
+larger than the spread between takes.
+Mridangam stays synthetic. Tests:
+`tests/test_tabla_samples.py`.

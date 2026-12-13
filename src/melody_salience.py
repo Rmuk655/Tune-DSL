@@ -500,7 +500,12 @@ def _torch():
 def _predict_torch(torch, h, layers):
     import torch.nn.functional as F
     dev = "cuda" if torch.cuda.is_available() else "cpu"
-    with torch.no_grad():
+    # cuDNN runs float32 convolutions in TF32 by default on Ampere and
+    # newer GPUs (10-bit mantissa): the map then drifts about 2e-4 from the
+    # float32 NumPy forward. Full float32 keeps it within 1e-5.
+    cudnn = torch.backends.cudnn
+    with torch.no_grad(), cudnn.flags(enabled=cudnn.enabled, benchmark=cudnn.benchmark,
+                                      deterministic=cudnn.deterministic, allow_tf32=False):
         x = torch.from_numpy(np.ascontiguousarray(h)).to(dev)[None]   # (1, 6, F, T)
         for layer in layers:
             if layer[0] == "bn":
@@ -578,7 +583,7 @@ def salience(y: np.ndarray, sr: int, cache_dir: Optional[str] = None) -> np.ndar
             keep = sal.astype(np.float16)
             os.makedirs(cache_dir, exist_ok=True)
             np.save(os.path.join(cache_dir, key + ".npy"), keep)
-    if budget > 0 and keep.nbytes <= budget:
+    if budget > 0 and keep is not None and keep.nbytes <= budget:
         _MEMO[mkey] = keep.copy()
         while sum(v.nbytes for v in _MEMO.values()) > budget:
             _MEMO.pop(next(iter(_MEMO)))

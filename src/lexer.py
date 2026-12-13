@@ -68,6 +68,9 @@ KEYWORDS = {
 }
 
 PITCH_CLASSES = {"A", "B", "C", "D", "E", "F", "G"}
+# ASCII digits only: str.isdigit() is also true for characters such as
+# "\u00b2" (superscript two) that int() and float() reject.
+_DIGITS = frozenset("0123456789")
 
 
 @dataclass
@@ -127,7 +130,7 @@ class Lexer:
         if nxt in ("s", "b"):
             i += 1
             nxt = self._peek(i)
-        if nxt is None or not nxt.isdigit():
+        if nxt is None or nxt not in _DIGITS:
             return False
         i += 1
         # consume all digits (octave could theoretically be multi-digit, keep simple: 1 digit)
@@ -174,15 +177,15 @@ class Lexer:
                     self._add(TokType.IDENT, text, line, col)
                 continue
 
-            if c.isdigit():
+            if c in _DIGITS:
                 text = self._advance()
-                while self._peek() is not None and self._peek().isdigit():
+                while self._peek() is not None and self._peek() in _DIGITS:
                     text += self._advance()
                 is_float = False
-                if self._peek() == "." and self._peek(1) is not None and self._peek(1).isdigit():
+                if self._peek() == "." and self._peek(1) is not None and self._peek(1) in _DIGITS:
                     is_float = True
                     text += self._advance()
-                    while self._peek() is not None and self._peek().isdigit():
+                    while self._peek() is not None and self._peek() in _DIGITS:
                         text += self._advance()
                 if is_float:
                     self._add(TokType.FLOAT, float(text), line, col)
