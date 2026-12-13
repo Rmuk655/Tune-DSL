@@ -189,11 +189,6 @@ def test_cli_sf2_needs_python_backend(tmp_path):
     assert result.returncode == 1
     assert "--backend python" in result.stderr
 
-
-if __name__ == "__main__":
-    import pytest
-    raise SystemExit(pytest.main([__file__, "-v"]))
-
 def test_export_midi_unwritable_tempo_exits_cleanly(tmp_path):
     # review regression: a tempo below the MIDI tempo-meta range used to
     # escape as an OverflowError traceback after the WAV was written
@@ -222,3 +217,46 @@ def test_cli_stereo_flag_on_compiled_backends(tmp_path):
         assert result.returncode == 0, result.stderr
         with wave.open(str(out)) as w:
             assert w.getnchannels() == 2
+
+
+SIMPLE = "instrument s = sine\npattern p { note C4 : 1 }\nplay s p\n"
+
+
+def test_cli_accepts_utf8_bom_source(tmp_path):
+    src = tmp_path / "bom.tune"
+    src.write_bytes(b"\xef\xbb\xbf" + SIMPLE.encode())
+    result = run_cli(str(src), "-o", str(tmp_path / "bom.wav"))
+    assert result.returncode == 0, result.stderr
+
+
+def test_cli_non_utf8_source_errors_cleanly(tmp_path):
+    src = tmp_path / "latin1.tune"
+    src.write_bytes(b"# caf\xe9\n" + SIMPLE.encode())
+    result = run_cli(str(src))
+    assert result.returncode == 1
+    assert "not UTF-8" in result.stderr and "Traceback" not in result.stderr
+
+
+def test_cli_unwritable_outputs_error_cleanly(tmp_path):
+    src = tmp_path / "ok.tune"
+    src.write_text(SIMPLE)
+    for args in (["-o", str(tmp_path / "missing" / "x.wav")],
+                 ["-o", str(tmp_path)],
+                 ["-o", str(tmp_path / "x.wav"), "--export-midi",
+                  str(tmp_path / "missing" / "x.mid")]):
+        result = run_cli(str(src), *args)
+        assert result.returncode == 1, args
+        assert "cannot write" in result.stderr and "Traceback" not in result.stderr
+
+
+def test_cli_compare_to_a_non_wav_errors_cleanly(tmp_path):
+    src = tmp_path / "ok.tune"
+    src.write_text(SIMPLE)
+    result = run_cli(str(src), "-o", str(tmp_path / "x.wav"), "--compare-to", str(src))
+    assert result.returncode == 1
+    assert "error comparing audio" in result.stderr and "Traceback" not in result.stderr
+
+
+if __name__ == "__main__":
+    import pytest
+    raise SystemExit(pytest.main([__file__, "-v"]))

@@ -3,7 +3,7 @@
 ## A note on how this file was produced
 
 This document was written by reading the source and running the actual
-test suite (`615 passed` — see
+test suite (current counts in
 [TEST_MATRIX.md](TEST_MATRIX.md)), not from a historical bug tracker —
 none exists for this project. There are accordingly no dated,
 numbered `BUG-XXX` entries here with a "reported by / fixed by" trail;

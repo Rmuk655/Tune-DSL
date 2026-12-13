@@ -87,8 +87,10 @@ def test_dce_counter_keeps_legacy_per_pattern_meaning():
            "pattern m {\nnote C4 : 1 @ 0\nnote D4 : 1\n}\nplay a m\nplay b m\n")
     r = analyze(parse(src))
     assert r.dce_eliminated == 1
-    assert [len(t.events) for t in r.tracks] == [1, 1]
-    assert r.tracks[0].events[0].start_beat == 1.0
+    # the vel-0 note is not synthesized; it stays only as a rest (timeline)
+    sounding = [[ev for ev in t.events if ev.freq_hz is not None] for t in r.tracks]
+    assert [len(evs) for evs in sounding] == [1, 1]
+    assert sounding[0][0].start_beat == 1.0
 
 
 def test_slide_and_strum_track_fields():

@@ -43,9 +43,72 @@ def _hash_u32(x: np.ndarray) -> np.ndarray:
     return x
 
 
-def waveform_sample(waveform: str, phase: np.ndarray, idx: np.ndarray = None) -> np.ndarray:
+# Band-limited (polyBLEP) oscillators, on with SemanticResult.bandlimit
+# (tune.py --bandlimit / --polish). The naive saw, square and pulse jump
+# by 2 within one sample, which folds harmonics above Nyquist back into
+# the audio band (aliasing: about -21 dB under the harmonics at C4,
+# -12 dB at C7). polyBLEP subtracts a two-sample polynomial step residual
+# at every jump. The C++ (codegen.py) and MLIR (codegen_mlir.py) backends
+# give these waveforms ids 6 / 7 / 8 and run the same operations in the
+# same order; dt and 1/dt are per-note constants computed here once.
+BANDLIMITED = ("saw", "square", "pulse")
+
+
+def blep_step(step):
+    """Per-sample (dt, 1/dt) from the per-sample phase step (frequency /
+    sample rate) of a note whose pitch moves; dt at most 0.5."""
+    dt = np.minimum(step, 0.5)
+    return dt, 1.0 / dt
+
+
+def blep_params(ev, bandlimit, sample_rate: int = SAMPLE_RATE):
+    """(dt, 1/dt) of a band-limited note, or None (naive waveform). dt is
+    the phase step per sample at the note's highest base frequency (the
+    slide start or the target), at most 0.5. Notes whose pitch moves
+    (slide, vibrato, bend) replace it by the per-sample step (blep_step)
+    in _mix_events."""
+    if not bandlimit or getattr(ev, "waveform", None) not in BANDLIMITED or ev.freq_hz is None:
+        return None
+    f = float(ev.freq_hz)
+    sf = getattr(ev, "slide_from_freq", None)
+    if sf is not None and float(sf) > f:
+        f = float(sf)
+    dt = min(f / sample_rate, 0.5)
+    return dt, 1.0 / dt
+
+
+def poly_blep(t: np.ndarray, dt: float, idt: float) -> np.ndarray:
+    """The polyBLEP residual of a unit upward step at phase 0:
+        t < dt      x = t/dt:      (x + x - x*x) - 1
+        t > 1 - dt  x = (t-1)/dt:  ((x*x + x) + x) + 1
+        otherwise   0
+    (1/dt is passed in, so every backend multiplies by the same constant)."""
+    x1 = t * idt
+    a = ((x1 + x1) - x1 * x1) - 1.0
+    x2 = (t - 1.0) * idt
+    b = ((x2 * x2 + x2) + x2) + 1.0
+    return np.where(t < dt, a, np.where(t > 1.0 - dt, b, 0.0))
+
+
+def waveform_sample(waveform: str, phase: np.ndarray, idx: "np.ndarray | None" = None,
+                    blep=None) -> np.ndarray:
     """phase is in [0, 1) per-sample, representing position within one cycle.
-    idx (absolute sample index) is only used by "noise", which ignores phase."""
+    idx (absolute sample index) is only used by "noise", which ignores phase.
+    blep = (dt, 1/dt) from blep_params makes saw / square / pulse band-limited."""
+    if blep is not None and waveform in BANDLIMITED:
+        dt, idt = blep
+        if waveform == "saw":
+            return (2.0 * phase - 1.0) - poly_blep(phase, dt, idt)
+        off = 0.5 if waveform == "square" else 0.75
+        naive = waveform_sample(waveform, phase)
+        q = phase + off
+        q = q - np.floor(q)
+        v = (naive + poly_blep(phase, dt, idt)) - poly_blep(q, dt, idt)
+        if waveform == "pulse":
+            # the 25 % pulse averages -0.5: lift it to zero mean, so notes
+            # do not start and stop with a DC step (a low thump)
+            v = v + 0.5
+        return v
     if waveform == "sine":
         return np.sin(2 * np.pi * phase)
     if waveform == "square":
@@ -57,6 +120,7 @@ def waveform_sample(waveform: str, phase: np.ndarray, idx: np.ndarray = None) ->
     if waveform == "pulse":  # fixed 25% duty cycle
         return np.where(phase < 0.25, 1.0, -1.0)
     if waveform == "noise":
+        assert idx is not None, "noise needs absolute sample indices"
         h = _hash_u32(idx)
         return (h.astype(np.float64) / 4294967295.0) * 2.0 - 1.0
     raise ValueError(f"unknown waveform {waveform!r}")
@@ -450,8 +514,8 @@ def kit_voice(name: str, sample_rate: int = SAMPLE_RATE, tune_hz=None) -> np.nda
                   "hitom": (200.0, 150.0)}[name]
         wave = _sweep(t, f0, f1, 0.08, sample_rate) * env
     elif name in ("crash", "ride"):
-        squares = sum(np.where(np.mod(f * t, 1.0) < 0.5, 1.0, -1.0)
-                      for f in (296.0, 383.0, 517.0, 673.0, 811.0))
+        squares = np.asarray(sum(np.where(np.mod(f * t, 1.0) < 0.5, 1.0, -1.0)
+                                 for f in (296.0, 383.0, 517.0, 673.0, 811.0)))
         noise_amt = 0.8 if name == "crash" else 0.35
         wave = (noise_amt * apply_highpass(noise, 4000.0, sample_rate)
                 + 0.1 * apply_highpass(squares, 2000.0, sample_rate)) * env
@@ -483,7 +547,7 @@ def _event_seconds(ev, tempo_bpm):
     return start_sec, dur_sec
 
 
-def mod_phase(ev, n: int, sample_rate: int, slide_from=None) -> np.ndarray:
+def mod_phase(ev, n: int, sample_rate: int, slide_from=None, with_step=False):
     """Phase of a note whose pitch moves (vibrato and/or a bend curve,
     optionally on top of a slide). Pitch offset in semitones at t:
         bend(u), u = t/T: piecewise linear through the note's points
@@ -514,16 +578,21 @@ def mod_phase(ev, n: int, sample_rate: int, slide_from=None) -> np.ndarray:
     else:
         base = np.full(n, ev.freq_hz)
     freq = base * _libm(math.exp2, semis / 12.0)
+    step = freq / sample_rate
     raw = np.empty(n, dtype=np.float64)
     raw[0] = 0.0
-    raw[1:] = np.cumsum(freq[:-1] / sample_rate)
+    raw[1:] = np.cumsum(step[:-1])
+    if with_step:
+        # (phase, per-sample phase step): the step feeds polyBLEP
+        return np.mod(raw, 1.0), step
     return np.mod(raw, 1.0)
 
 
 def _mix_events(buffer: np.ndarray, note_events, tempo_bpm: float, sample_rate: int,
-                gains=None) -> np.ndarray:
+                gains=None, bandlimit=False) -> np.ndarray:
     """Adds every event into buffer (returned; it grows only for drum-hit
-    tails). gains maps instrument name -> gain; amplitude is velocity*gain."""
+    tails). gains maps instrument name -> gain; amplitude is velocity*gain.
+    bandlimit: polyBLEP saw / square / pulse (blep_params)."""
     for ev in note_events:
         gain = 1.0
         if gains is not None:
@@ -549,8 +618,13 @@ def _mix_events(buffer: np.ndarray, note_events, tempo_bpm: float, sample_rate: 
         t = np.arange(n, dtype=np.float64) / sample_rate
 
         slide_from = getattr(ev, "slide_from_freq", None)
+        blep = blep_params(ev, bandlimit, sample_rate)
         if getattr(ev, "vibrato", None) is not None or getattr(ev, "bend", None) is not None:
-            phase = mod_phase(ev, n, sample_rate, slide_from)
+            if blep is not None:
+                phase, step = mod_phase(ev, n, sample_rate, slide_from, with_step=True)
+                blep = blep_step(step)
+            else:
+                phase = mod_phase(ev, n, sample_rate, slide_from)
         elif slide_from is not None:
             # Frequency ramps linearly from f1 to f2 over the note's
             # actual duration T: f(t) = f1 + (f2-f1)*(t/T). Phase is the
@@ -564,11 +638,15 @@ def _mix_events(buffer: np.ndarray, note_events, tempo_bpm: float, sample_rate: 
             T = n / sample_rate  # actual rendered duration, matches sample count exactly
             phase_raw = f1 * t + (f2 - f1) * (t * t) / (2.0 * T)
             phase = np.mod(phase_raw, 1.0)
+            if blep is not None:
+                # instantaneous frequency f1 + (f2-f1)*t/T, per sample
+                blep = blep_step((f1 + ((f2 - f1) * t) / T) / sample_rate)
         else:
             phase = np.mod(ev.freq_hz * t, 1.0)
 
         idx = start_sample + np.arange(n, dtype=np.int64)
-        wave = waveform_sample(ev.waveform, phase, idx)
+        assert isinstance(phase, np.ndarray)
+        wave = waveform_sample(ev.waveform, phase, idx, blep)
 
         # envelope: per-instrument attack/release override if given,
         # otherwise the default short 5ms fade (click prevention). Each
@@ -666,7 +744,7 @@ def render_track_stem(result, track_index: int, sample_rate: int = SAMPLE_RATE) 
     info = _info(result, track.instrument)
     stem = np.zeros(total, dtype=np.float64)
     stem = _mix_events(stem, track.events, result.tempo_bpm, sample_rate,
-                       {track.instrument: info.gain})
+                       {track.instrument: info.gain}, getattr(result, "bandlimit", False))
     if info.effects:
         stem = apply_effects(stem, info.effects, sample_rate)
     return stem
@@ -679,7 +757,8 @@ def render_key(result, duck, sample_rate: int = SAMPLE_RATE) -> np.ndarray:
     events = [ev for t in result.tracks for ev in t.events]
     key = np.zeros(_track_total_samples(result, events, sample_rate), dtype=np.float64)
     return _mix_events(key, mixing.key_events(result, duck), result.tempo_bpm, sample_rate,
-                       {duck.key: _info(result, duck.key).gain})
+                       {duck.key: _info(result, duck.key).gain},
+                       getattr(result, "bandlimit", False))
 
 
 def _finish(channels, result, sample_rate):
@@ -745,7 +824,8 @@ def render_tracks(result, sample_rate: int = SAMPLE_RATE, stereo=None) -> np.nda
 
     if not per_track:
         buffer = np.zeros(_track_total_samples(result, events, sample_rate), dtype=np.float64)
-        buffer = _mix_events(buffer, events, result.tempo_bpm, sample_rate, gains)
+        buffer = _mix_events(buffer, events, result.tempo_bpm, sample_rate, gains,
+                             getattr(result, "bandlimit", False))
         if result.effects:
             buffer = apply_effects(buffer, result.effects, sample_rate)
         if getattr(result, "master", None) is not None:
@@ -780,7 +860,7 @@ def render_tracks(result, sample_rate: int = SAMPLE_RATE, stereo=None) -> np.nda
         if len(x) == 0:
             continue
         wet = apply_bus_effects(x, bus.effects, sample_rate)
-        if stereo:
+        if gains is not None:  # stereo
             wet = np.stack([wet * gains[0], wet * gains[1]], axis=1)
         n = max(len(mix), len(wet))
         mix = _pad_to(mix, n) + _pad_to(wet, n)

@@ -54,9 +54,11 @@ from codegen import (backend_events, event_sample_range, event_amplitude,
                      total_sample_count, kit_voice_key)
 from indian_kit import INDIAN_KIT, kit_recipe, kit_seed
 import mixing
+import reference as ref
 
 SAMPLE_RATE = 44100
 WAVEFORM_ID = {"sine": 0, "square": 1, "saw": 2, "triangle": 3, "pulse": 4, "noise": 5}
+BL_WAVEFORM_ID = {"saw": 6, "square": 7, "pulse": 8}   # polyBLEP (result.bandlimit)
 EFFECT_ID = {"lowpass": 0, "highpass": 1, "distortion": 2, "tremolo": 3, "delay": 4}
 
 
@@ -71,12 +73,37 @@ class MlirBackendError(Exception):
 # numerically diffed against reference.py, waveform by waveform and
 # effect by effect, prior to this integration.
 _MLIR_FUNCTION_LIBRARY = r"""
+// polyBLEP residual of a unit upward step at phase 0 (reference.poly_blep),
+// same operations in the same order; both sides computed, then selected
+func.func @poly_blep(%t: f64, %dt: f64, %idt: f64) -> f64 {
+  %one = arith.constant 1.0 : f64
+  %zero = arith.constant 0.0 : f64
+  %x1 = arith.mulf %t, %idt : f64
+  %s1 = arith.addf %x1, %x1 : f64
+  %q1 = arith.mulf %x1, %x1 : f64
+  %d1 = arith.subf %s1, %q1 : f64
+  %a = arith.subf %d1, %one : f64
+  %tm1 = arith.subf %t, %one : f64
+  %x2 = arith.mulf %tm1, %idt : f64
+  %q2 = arith.mulf %x2, %x2 : f64
+  %e1 = arith.addf %q2, %x2 : f64
+  %e2 = arith.addf %e1, %x2 : f64
+  %b = arith.addf %e2, %one : f64
+  %lim = arith.subf %one, %dt : f64
+  %c1 = arith.cmpf olt, %t, %dt : f64
+  %c2 = arith.cmpf ogt, %t, %lim : f64
+  %r2 = arith.select %c2, %b, %zero : f64
+  %r = arith.select %c1, %a, %r2 : f64
+  return %r : f64
+}
+
 func.func @synth_event(%buffer: memref<?xf64>, %total_samples: index,
                         %freq: f64, %start_sample: index, %n_samples: index,
                         %waveform_id: index, %velocity: f64,
                         %attack: index, %release: index,
                         %attack_step: f64, %release_step: f64,
-                        %slide: i1, %slide_from: f64, %slide_df: f64, %slide_two_t: f64) {
+                        %slide: i1, %slide_from: f64, %slide_df: f64, %slide_two_t: f64,
+                        %bl_dt: f64, %bl_idt: f64) {
   %c0 = arith.constant 0 : index
   %c1 = arith.constant 1 : index
   %remaining = arith.subi %total_samples, %start_sample : index
@@ -94,17 +121,27 @@ func.func @synth_event(%buffer: memref<?xf64>, %total_samples: index,
       %s_i64 = arith.index_cast %s : index to i64
       %s_f = arith.sitofp %s_i64 : i64 to f64
       %t = arith.divf %s_f, %sample_rate : f64
-      %raw = scf.if %slide -> f64 {
+      %raw, %bdt, %bidt = scf.if %slide -> (f64, f64, f64) {
         // linear glide: phase = f1*t + (f2-f1)*t^2/(2T)
         %f1t = arith.mulf %slide_from, %t : f64
         %tt = arith.mulf %t, %t : f64
         %dft = arith.mulf %slide_df, %tt : f64
         %q = arith.divf %dft, %slide_two_t : f64
         %g = arith.addf %f1t, %q : f64
-        scf.yield %g : f64
+        // band-limit step per sample: (f1 + (df*t)/T) / sr, at most 0.5
+        %hlf = arith.constant 0.5 : f64
+        %one_s = arith.constant 1.0 : f64
+        %T_s = arith.mulf %slide_two_t, %hlf : f64
+        %dfl = arith.mulf %slide_df, %t : f64
+        %dfq = arith.divf %dfl, %T_s : f64
+        %fr_s = arith.addf %slide_from, %dfq : f64
+        %st_s = arith.divf %fr_s, %sample_rate : f64
+        %dt_s = arith.minimumf %st_s, %hlf : f64
+        %idt_s = arith.divf %one_s, %dt_s : f64
+        scf.yield %g, %dt_s, %idt_s : f64, f64, f64
       } else {
         %p = arith.mulf %freq, %t : f64
-        scf.yield %p : f64
+        scf.yield %p, %bl_dt, %bl_idt : f64, f64, f64
       }
       %raw_floor = math.floor %raw : f64
       %phase = arith.subf %raw, %raw_floor : f64
@@ -176,6 +213,57 @@ func.func @synth_event(%buffer: memref<?xf64>, %total_samples: index,
         %scaled = arith.mulf %ratio, %two : f64
         %one = arith.constant 1.0 : f64
         %v = arith.subf %scaled, %one : f64
+        scf.yield %v : f64
+      }
+      case 6 {
+        // polyBLEP saw: (2p - 1) - blep(p)
+        %two = arith.constant 2.0 : f64
+        %one = arith.constant 1.0 : f64
+        %scaled = arith.mulf %phase, %two : f64
+        %naive = arith.subf %scaled, %one : f64
+        %bp = func.call @poly_blep(%phase, %bdt, %bidt) : (f64, f64, f64) -> f64
+        %v = arith.subf %naive, %bp : f64
+        scf.yield %v : f64
+      }
+      case 7 {
+        // polyBLEP square: (naive + blep(p)) - blep(frac(p + 0.5))
+        %two = arith.constant 2.0 : f64
+        %one = arith.constant 1.0 : f64
+        %half = arith.constant 0.5 : f64
+        %scaled = arith.mulf %phase, %two : f64
+        %floored = math.floor %scaled : f64
+        %term = arith.mulf %floored, %two : f64
+        %naive = arith.subf %one, %term : f64
+        %q0 = arith.addf %phase, %half : f64
+        %qf = math.floor %q0 : f64
+        %q = arith.subf %q0, %qf : f64
+        %bp = func.call @poly_blep(%phase, %bdt, %bidt) : (f64, f64, f64) -> f64
+        %bq = func.call @poly_blep(%q, %bdt, %bidt) : (f64, f64, f64) -> f64
+        %up = arith.addf %naive, %bp : f64
+        %v = arith.subf %up, %bq : f64
+        scf.yield %v : f64
+      }
+      case 8 {
+        // polyBLEP pulse (25 %): (naive + blep(p)) - blep(frac(p + 0.75))
+        %four = arith.constant 4.0 : f64
+        %two = arith.constant 2.0 : f64
+        %one = arith.constant 1.0 : f64
+        %tq = arith.constant 0.75 : f64
+        %scaled = arith.mulf %phase, %four : f64
+        %floored = math.floor %scaled : f64
+        %capped = arith.minimumf %floored, %one : f64
+        %term = arith.mulf %capped, %two : f64
+        %naive = arith.subf %one, %term : f64
+        %q0 = arith.addf %phase, %tq : f64
+        %qf = math.floor %q0 : f64
+        %q = arith.subf %q0, %qf : f64
+        %bp = func.call @poly_blep(%phase, %bdt, %bidt) : (f64, f64, f64) -> f64
+        %bq = func.call @poly_blep(%q, %bdt, %bidt) : (f64, f64, f64) -> f64
+        %up = arith.addf %naive, %bp : f64
+        %v0 = arith.subf %up, %bq : f64
+        // + 0.5: zero mean (reference.waveform_sample)
+        %hv = arith.constant 0.5 : f64
+        %v = arith.addf %v0, %hv : f64
         scf.yield %v : f64
       }
       default {
@@ -766,7 +854,7 @@ func.func @apply_reverb(%buf: memref<?xf64>, %n_in: index, %n_ir: index,
 """
 
 _SYNTH_SIG = ("memref<?xf64>, index, f64, index, index, index, f64, index, index, "
-              "f64, f64, i1, f64, f64, f64")
+              "f64, f64, i1, f64, f64, f64, f64, f64")
 
 
 _MLIR_MIX_LIBRARY = r"""
@@ -1421,13 +1509,27 @@ def _phased_synth_event():
     fn = fn.replace("func.func @synth_event(%buffer: memref<?xf64>,",
                     "func.func @synth_event_phased(%phase_buf: memref<?xf64>, "
                     "%buffer: memref<?xf64>,", 1)
-    lo = fn.index("      %raw = scf.if %slide -> f64 {")
+    lo = fn.index("      %raw, %bdt, %bidt = scf.if %slide")
     hi = fn.index("      %raw_floor")
-    return (fn[:lo] + "      %raw = memref.load %phase_buf[%s] : memref<?xf64>\n" + fn[hi:])
+    load = ("      %raw = memref.load %phase_buf[%s] : memref<?xf64>\n"
+            "      %s_n = arith.addi %s, %n_samples : index\n"
+            "      %st_m = memref.load %phase_buf[%s_n] : memref<?xf64>\n"
+            "      %hlf_m = arith.constant 0.5 : f64\n"
+            "      %one_m = arith.constant 1.0 : f64\n"
+            "      %dt_m = arith.minimumf %st_m, %hlf_m : f64\n"
+            "      %idt_m = arith.divf %one_m, %dt_m : f64\n"
+            "      %is_bl = arith.cmpf ogt, %bl_dt, %hlf_m : f64\n")
+    # band-limited notes (bl_dt > 0) use the per-sample step, the rest keep bl_dt
+    load = load.replace("%is_bl = arith.cmpf ogt, %bl_dt, %hlf_m", "%is_bl = arith.cmpf ogt, %bl_dt, %zero_m")
+    load += ("      %bdt = arith.select %is_bl, %dt_m, %bl_dt : f64\n"
+             "      %bidt = arith.select %is_bl, %idt_m, %bl_idt : f64\n")
+    load = "      %zero_m = arith.constant 0.0 : f64\n" + load
+    return fn[:lo] + load + fn[hi:]
 
 
 # Running phase of a note whose pitch moves (reference.mod_phase):
-# pbuf[s] = sum_{k<s} f(k/sr)/sr, with f = base * 2^((bend + vib)/12).
+# pbuf[s] = sum_{k<s} f(k/sr)/sr, with f = base * 2^((bend + vib)/12);
+# pbuf[n + s] = f(s/sr)/sr, the step (band-limited oscillators use it).
 # pts holds (x, y, slope) triples of the bend curve.
 _MLIR_MOD_LIBRARY = r"""
 func.func @mod_phase(%pbuf: memref<?xf64>, %n: index, %freq: f64, %slide: i1,
@@ -1487,6 +1589,8 @@ func.func @mod_phase(%pbuf: memref<?xf64>, %n: index, %freq: f64, %slide: i1,
     %fr = arith.mulf %base, %p : f64
     memref.store %acc, %pbuf[%s] : memref<?xf64>
     %q = arith.divf %fr, %sr : f64
+    %sn = arith.addi %s, %n : index
+    memref.store %q, %pbuf[%sn] : memref<?xf64>
     %acc2 = arith.addf %acc, %q : f64
     scf.yield %acc2 : f64
   }
@@ -1593,7 +1697,8 @@ class _Body:
         return "\n".join(self.lines) + "\n"
 
 
-def _synth_call(body, buf, cur_len, ev, start_sample, n_samples, amp, sample_rate):
+def _synth_call(body, buf, cur_len, ev, start_sample, n_samples, amp, sample_rate,
+                bandlimit=False):
     """One func.call @synth_event for a pitched event."""
     a, r, a_step, r_step = _envelope_args(ev, n_samples, sample_rate)
     slide_from = getattr(ev, "slide_from_freq", None)
@@ -1604,10 +1709,14 @@ def _synth_call(body, buf, cur_len, ev, start_sample, n_samples, amp, sample_rat
     else:
         f1 = df = 0.0
         two_t = 1.0
+    blep = ref.blep_params(ev, bandlimit, sample_rate)
+    dt, idt = blep if blep is not None else (0.0, 0.0)
+    wid = BL_WAVEFORM_ID[ev.waveform] if blep is not None else WAVEFORM_ID[ev.waveform]
     args = [buf, body.index(cur_len), body.f64(ev.freq_hz), body.index(start_sample),
-            body.index(n_samples), body.index(WAVEFORM_ID[ev.waveform]), body.f64(amp),
+            body.index(n_samples), body.index(wid), body.f64(amp),
             body.index(a), body.index(r), body.f64(a_step), body.f64(r_step),
-            body.i1(slide_from is not None), body.f64(f1), body.f64(df), body.f64(two_t)]
+            body.i1(slide_from is not None), body.f64(f1), body.f64(df), body.f64(two_t),
+            body.f64(dt), body.f64(idt)]
     if not has_pitch_mod(ev):
         body.emit(f"func.call @synth_event({', '.join(args)}) : ({_SYNTH_SIG}) -> ()")
         return
@@ -1622,7 +1731,7 @@ def _synth_call(body, buf, cur_len, ev, start_sample, n_samples, amp, sample_rat
         vib, w, depth, delay = False, 0.0, 0.0, 0.0
     pbuf, pts = body.name(), body.name()
     nn = body.index(n_samples)
-    body.emit(f"{pbuf} = memref.alloc({nn}) : memref<?xf64>")
+    body.emit(f"{pbuf} = memref.alloc({body.index(2 * n_samples)}) : memref<?xf64>")
     body.emit(f"{pts} = memref.alloc({body.index(max(len(flat), 1))}) : memref<?xf64>")
     for i, v in enumerate(flat):
         body.emit(f"memref.store {body.f64(v)}, {pts}[{body.index(i)}] : memref<?xf64>")
@@ -1945,7 +2054,8 @@ def _generate_stems(result, sample_rate):
                 continue
             vel = getattr(ev, "velocity", 1.0)
             amp = vel * gain if gain != 1.0 else vel
-            _synth_call(body, stem, cur, ev, start, n, amp, sample_rate)
+            _synth_call(body, stem, cur, ev, start, n, amp, sample_rate,
+                        getattr(result, "bandlimit", False))
 
     # duck keys (reference.render_key): the key's events, synth only
     key_bufs = {}
@@ -2328,7 +2438,8 @@ def _generate_legacy(result: SemanticResult, sample_rate: int = SAMPLE_RATE, emp
         if n_samples <= 0:
             continue
         _synth_call(body, "%buf", total_samples, ev, start_sample, n_samples,
-                    event_amplitude(ev, result), sample_rate)
+                    event_amplitude(ev, result), sample_rate,
+                    getattr(result, "bandlimit", False))
         calls += 1
     synth_calls = body.text() if calls else "  // (no pitched events)\n"
 

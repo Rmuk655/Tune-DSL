@@ -100,9 +100,14 @@ def test_mono_bass_band_reads_under_a_low_pad(riff, monkeypatch):
     def bass_f1():
         raw = tp.detect_mono(mix.astype(np.float32), SR, bands=True)
         return _f1(truth, [r for r in raw if r.midi <= tp.BASS_MAX_MIDI + 2])
+    full = bass_f1()
+    # the alt band on its own (no own-energy check, no octave hold)
+    monkeypatch.setattr(tp, "MONO_BASS_OWN_MIN", 0.0)
+    monkeypatch.setattr(tp, "MONO_BASS_OCTAVE_HOLD", False)
     with_alt = bass_f1()
     monkeypatch.setattr(tp, "MONO_BASS_ALT_HZ", 0.0)
-    assert with_alt >= 0.6 and bass_f1() < 0.4   # 0.71 and 0.24; E2 under the E3 pad is an octave, left alone
+    without = bass_f1()
+    assert full >= 0.9 and with_alt >= 0.6 and without < 0.4   # 0.97, 0.71, 0.24; E2 under the E3 pad is an octave, left alone
 
 
 def _kick(dur):
@@ -163,6 +168,29 @@ def test_mono_stems_reads_each_stem(riff, monkeypatch):
     assert _f1(truth_lead, [r for r in tr2.raw_notes if r.midi > tp.BASS_MAX_MIDI + 2]) < 0.5
 
 
+def test_mono_stem_bass_reads_with_the_pitch_skip(riff, monkeypatch):
+    # mono on a bass stem skips MONO_STEM_BASS_PITCH_SKIP of each
+    # segment's attack (the stem keeps the kick's attack); 0 turns it off
+    bass, lead = riff
+    stems = {"bass": (bass, SR), "other": (lead, SR)}
+    real = tp.detect_mono
+    skips = []
+
+    def spy(y, sr, *a, **kw):
+        skips.append(kw.get("pitch_skip", 0.0))
+        return real(y, sr, *a, **kw)
+    monkeypatch.setattr(tp, "detect_mono", spy)
+    tr = tp.transcribe_stems(stems, method="mono", tempo_bpm=120, drums=False)
+    assert tp.MONO_STEM_BASS_PITCH_SKIP > 0
+    assert tp.MONO_STEM_BASS_PITCH_SKIP in skips
+    lo = [r for r in tr.raw_notes if r.midi <= tp.BASS_MAX_MIDI + 2]
+    assert _f1(_truth(BASS, 0.5, 4), lo) >= 0.9     # a clean bass keeps every note
+    skips.clear()
+    monkeypatch.setattr(tp, "MONO_STEM_BASS_PITCH_SKIP", 0.0)
+    tp.transcribe_stems(stems, method="mono", tempo_bpm=120, drums=False)
+    assert skips and not any(skips)
+
+
 AMP78 = 0.4   # 7th/8th partials of the test tone: under 1/3 of the fundamental's salience
 
 
@@ -220,3 +248,116 @@ def test_cqt_low_gate_keeps_rejecting_subharmonics(monkeypatch):
     got = {r.midi for r in tp.detect_cqt(y, SR)}
     assert set(notes) <= got
     assert not any(m - 12 in got or m - 19 in got for m in notes)
+
+
+def _sines(midis, dur):
+    t = np.arange(int(dur * SR)) / SR
+    return np.asarray(0.2 * sum(np.sin(2 * np.pi * _hz(m) * t) for m in midis)).astype(np.float32)
+
+
+def test_fill_fundamental_lifts_a_missing_fundamental():
+    # A2 + E3 repeat at A1, which nothing plays: the A1 reading moves to A2
+    y = _sines([45, 52], 0.5)
+    assert abs(tp._fill_fundamental(y, SR, _hz(33), 0.04) - _hz(45)) < 0.5
+    # a played note keeps its f0, with or without upper partials
+    assert tp._fill_fundamental(_sines([45], 0.5), SR, _hz(45), 0.04) == _hz(45)
+    assert tp._fill_fundamental(_partials(45, 0.5, WEAK_ROOT), SR, _hz(45), 0.04) == _hz(45)
+    # off on short chunks
+    assert tp._fill_fundamental(y[:1000], SR, _hz(33), 0.04) == _hz(33)
+
+
+def test_segment_pitch_low_keeps_the_fading_fundamental():
+    # E2 whose fundamental fades: the later probes read E3, the median too
+    y = np.concatenate([_sines([40], 0.2), _sines([52], 0.4)])
+    assert abs(tp._segment_pitch_low(y, SR, _hz(52)) - _hz(40)) / _hz(40) < 0.03
+    # a move that is not an octave is a new note: the reading stays
+    y = np.concatenate([_sines([45], 0.2), _sines([52], 0.4)])
+    assert tp._segment_pitch_low(y, SR, _hz(52)) == _hz(52)
+
+
+def test_pitch_splits_octave_cuts():
+    y = np.concatenate([_sines([40], 0.5), _sines([52], 0.5)])
+    assert len(tp._pitch_splits(y, SR, 0, len(y))) == 2
+    assert tp._pitch_splits(y, SR, 0, len(y), octave_cuts=False) == [(0, len(y))]
+    # a non-octave change still splits with octave_cuts off
+    y = np.concatenate([_sines([40], 0.5), _sines([47], 0.5)])
+    assert len(tp._pitch_splits(y, SR, 0, len(y), octave_cuts=False)) == 2
+
+
+def _bass_notes(roots, dur):
+    return [tp.RawNote(onset=i * dur, offset=(i + 1) * dur, midi=m, amp=0.5)
+            for i, m in enumerate(roots)]
+
+
+def test_lead_band_takes_the_smoother_line_over_a_chord_part(monkeypatch):
+    # square strums (C4-F4) over the lead band's corner and a louder saw
+    # lead at E5-E6: the first corner reads chord tones, a higher one the lead
+    roots = [48, 43, 45, 40] * 2
+    lead = [76, 79, 81, 83, 84, 83, 81, 79] * 2
+    chords = [[60, 64, 67], [59, 62, 67], [60, 64, 69], [59, 64, 68]] * 2
+    strum = np.concatenate([sum(0.25 * _tone(m, 1.0, "square") for m in c) for c in chords])
+    mel = 0.5 * _line(lead, 0.5, "saw", 1)
+    n = min(len(strum), len(mel))
+    y = (strum[:n] + mel[:n]).astype(np.float32)
+    bass = _bass_notes(roots, 1.0)
+    truth = _truth(lead, 0.5, 1)
+    monkeypatch.setattr(tp, "MONO_LEAD_CORNERS", ())
+    off = _f1(truth, tp._lead_band(y, SR, bass))
+    monkeypatch.setattr(tp, "MONO_LEAD_CORNERS", (1.3, 1.7, 2.2))
+    on = _f1(truth, tp._lead_band(y, SR, bass))
+    assert on >= 0.8 and off < 0.5   # 1.0 and 0.0
+
+
+def test_lead_band_keeps_a_clean_lead(riff, monkeypatch):
+    _bass, lead = riff
+    bass = _bass_notes(BASS * 4, 0.5)
+    monkeypatch.setattr(tp, "MONO_LEAD_CORNERS", ())
+    off = [(r.onset, r.midi) for r in tp._lead_band(lead, SR, bass)]
+    monkeypatch.setattr(tp, "MONO_LEAD_CORNERS", (1.3, 1.7, 2.2))
+    on = [(r.onset, r.midi) for r in tp._lead_band(lead, SR, bass)]
+    assert on == off
+
+
+# the corner set moved by -0.2 and +0.2 (the round-2 fixed factor broke
+# songs at 1.5 and 2.0): the choice must not hang on the exact grid
+SHIFTED_CORNERS = [(1.1, 1.5, 2.0), (1.5, 1.9, 2.4)]
+
+
+def _strum_and_lead():
+    roots = [48, 43, 45, 40] * 2
+    lead = [76, 79, 81, 83, 84, 83, 81, 79] * 2
+    chords = [[60, 64, 67], [59, 62, 67], [60, 64, 69], [59, 64, 68]] * 2
+    strum = np.concatenate([sum(0.25 * _tone(m, 1.0, "square") for m in c) for c in chords])
+    mel = 0.5 * _line(lead, 0.5, "saw", 1)
+    n = min(len(strum), len(mel))
+    return (strum[:n] + mel[:n]).astype(np.float32), _bass_notes(roots, 1.0), _truth(lead, 0.5, 1)
+
+
+@pytest.mark.parametrize("corners", SHIFTED_CORNERS)
+def test_lead_band_choice_survives_a_shifted_corner_grid(corners, monkeypatch):
+    y, bass, truth = _strum_and_lead()
+    monkeypatch.setattr(tp, "MONO_LEAD_CORNERS", corners)
+    assert _f1(truth, tp._lead_band(y, SR, bass)) >= 0.8
+
+
+@pytest.mark.parametrize("corners", SHIFTED_CORNERS)
+def test_lead_band_keeps_a_clean_lead_on_a_shifted_grid(riff, corners, monkeypatch):
+    _bass, lead = riff
+    bass = _bass_notes(BASS * 4, 0.5)
+    monkeypatch.setattr(tp, "MONO_LEAD_CORNERS", ())
+    off = [(r.onset, r.midi) for r in tp._lead_band(lead, SR, bass)]
+    monkeypatch.setattr(tp, "MONO_LEAD_CORNERS", corners)
+    assert [(r.onset, r.midi) for r in tp._lead_band(lead, SR, bass)] == off
+
+
+def test_lead_band_tolerance_prefers_the_lower_corner(monkeypatch):
+    # a higher corner must beat the lower reads by MONO_LEAD_TOL; at a
+    # tolerance of 1 every read ties and the first corner is kept
+    y, bass, _truth_notes = _strum_and_lead()
+    monkeypatch.setattr(tp, "MONO_LEAD_CORNERS", ())
+    base = [(r.onset, r.midi) for r in tp._lead_band(y, SR, bass)]
+    monkeypatch.setattr(tp, "MONO_LEAD_CORNERS", (1.3, 1.7, 2.2))
+    monkeypatch.setattr(tp, "MONO_LEAD_TOL", 1.0)
+    assert [(r.onset, r.midi) for r in tp._lead_band(y, SR, bass)] == base
+    monkeypatch.setattr(tp, "MONO_LEAD_TOL", 0.2)
+    assert [(r.onset, r.midi) for r in tp._lead_band(y, SR, bass)] != base

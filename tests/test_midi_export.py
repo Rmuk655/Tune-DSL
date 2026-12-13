@@ -334,10 +334,6 @@ def test_v2_more_than_15_melodic_instruments_errors(tmp_path):
     with pytest.raises(MidiExportError, match="at most 15"):
         export_midi(analyze(parse(src)), str(tmp_path / "out.mid"))
 
-
-if __name__ == "__main__":
-    raise SystemExit(pytest.main([__file__, "-v"]))
-
 # -- review regressions: values the MIDI meta events cannot hold --
 
 def test_export_rejects_time_numerator_over_255(tmp_path):
@@ -369,3 +365,16 @@ def test_export_allows_kits_with_same_program(tmp_path):
     mid = mido.MidiFile(str(tmp_path / "x.mid"))
     assert {(m.channel, m.program) for t in mid.tracks for m in t
             if m.type == "program_change"} == {(9, 25)}
+
+
+@requires_mido
+def test_trailing_rest_keeps_midi_as_long_as_the_audio(tmp_path):
+    r = analyze(parse("tempo 120\ninstrument s = sine\n"
+                      "pattern p { note C4 : 1  rest : 3 }\nplay s p\n"))
+    path = str(tmp_path / "rest.mid")
+    export_midi(r, path)
+    assert mido.MidiFile(path).length == pytest.approx(2.0)   # 4 beats at 120 bpm
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

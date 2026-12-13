@@ -83,8 +83,13 @@ def main():
             )
             sys.exit(1)
 
-        with open(path) as f:
-            text = f.read()
+        try:
+            with open(path, encoding="utf-8-sig") as f:
+                text = f.read()
+        except UnicodeDecodeError as e:
+            print(f"error: {path} is not UTF-8 text ({e.reason} at byte {e.start})",
+                  file=sys.stderr)
+            sys.exit(1)
 
         try:
             file_tempo, _entries = parse_chordsheet(text)
@@ -140,14 +145,22 @@ def main():
         compile_mlir_backend(result, out_path)
     else:
         samples = ref.render_program(result)
-        ref.write_wav(out_path, samples)
+        try:
+            ref.write_wav(out_path, samples)
+        except OSError as e:
+            print(f"error: cannot write {out_path}: {e.strerror or e}", file=sys.stderr)
+            sys.exit(1)
         duration = len(samples) / ref.SAMPLE_RATE
         print(f"wrote {out_path} ({duration:.2f}s, tempo {result.tempo_bpm:.0f} bpm, "
               f"{len(args.sources)} instrument(s))")
 
     if args.export_midi:
-        from midi_export import export_midi
-        export_midi(result, args.export_midi)
+        from midi_export import export_midi, MidiExportError
+        try:
+            export_midi(result, args.export_midi)
+        except (MidiExportError, OSError) as e:
+            print(f"error: cannot write {args.export_midi}: {e}", file=sys.stderr)
+            sys.exit(1)
         print(f"wrote {args.export_midi} (MIDI)")
 
     if args.compare_to:

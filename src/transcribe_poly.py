@@ -733,7 +733,7 @@ def _backtrack_onsets(events, frames, onsets):
     threshold, while the onset head shows a sub-threshold peak at the
     true attack."""
     by_pitch = {}
-    for k, (a, b, m, amp) in enumerate(events):
+    for k, (a, b, m, _amp) in enumerate(events):
         by_pitch.setdefault(m, []).append((a, b, k))
     out = list(events)
     for m, lst in by_pitch.items():
@@ -918,7 +918,9 @@ def detect_cqt(y, sr) -> List[RawNote]:
 def detect_mono(y, sr, min_hz: Optional[float] = None, bands: bool = False,
                 octave_ratio: float = 0.9, y_alt=None,
                 alt_range: Tuple[float, float] = (0.0, 0.0),
-                pitch_skip: float = 0.0) -> List[RawNote]:
+                pitch_skip: float = 0.0, own_min: float = 0.0,
+                octave_hold: bool = False, hold_own: float = 0.0,
+                hold_cuts: bool = False) -> List[RawNote]:
     """The legacy one-f0 segmenter. min_hz: lowest f0 searched.
     octave_ratio: autocorrelation share at which a shorter lag (a higher
     octave) wins over the best one. bands
@@ -929,7 +931,17 @@ def detect_mono(y, sr, min_hz: Optional[float] = None, bands: bool = False,
     octave of the f0 read from y (a chord tone next to the bass pulled
     the y reading off; _mono_bands). pitch_skip: seconds after a
     segment's start that the f0 reading skips, when the segment is long
-    enough (a kick on the bass note's attack reads as a low note)."""
+    enough (a kick on the bass note's attack reads as a low note).
+    own_min: move a reading up an octave when the audio has under this
+    share of its octave's energy at the f0 itself (_fill_fundamental).
+    octave_hold: a held note whose reading jumps an octave is one note
+    (a bass whose fundamental fades under its 2nd harmonic reads an
+    octave up for the rest of the note): the pitch split skips a change
+    of exactly an octave, and a segment whose readings differ by an
+    octave takes the lower one (_segment_pitch_low). hold_own: with
+    octave_hold, the lower reading needs this share of its octave's
+    energy at itself (0: no gate). hold_cuts: with octave_hold, still
+    split a segment at an octave change."""
     if bands and MONO_BANDS:
         two = _mono_bands(y, sr)
         if two is not None:
@@ -945,7 +957,8 @@ def detect_mono(y, sr, min_hz: Optional[float] = None, bands: bool = False,
     segs = _segment_notes(y, sr)
     if MONO_PITCH_SPLIT:
         segs = [part for start, end in segs
-                for part in _pitch_splits(y, sr, start, end, min_hz, octave_ratio)]
+                for part in _pitch_splits(y, sr, start, end, min_hz, octave_ratio,
+                                          octave_cuts=hold_cuts or not octave_hold)]
     skip = int(round(pitch_skip * sr))
     for start, end in segs:
         chunk = y[start:end]
@@ -953,6 +966,8 @@ def detect_mono(y, sr, min_hz: Optional[float] = None, bands: bool = False,
         f, rms = _segment_pitch(chunk[ps - start:], sr, peak, min_hz, octave_ratio)
         if f is None:
             continue
+        if octave_hold:
+            f = _segment_pitch_low(chunk[ps - start:], sr, f, min_hz, octave_ratio, hold_own)
         if ps > start:
             rms = float(np.sqrt(np.mean(np.asarray(chunk, dtype=np.float64) ** 2)))
         if y_alt is not None:
@@ -962,6 +977,8 @@ def detect_mono(y, sr, min_hz: Optional[float] = None, bands: bool = False,
                 semis = 12.0 * np.log2(f2 / f)
                 if abs(semis - 12.0 * round(semis / 12.0)) > 0.5:
                     f = f2
+        if own_min > 0:
+            f = _fill_fundamental(chunk[ps - start:], sr, f, own_min)
         on = min(start + lead, end - 1) if start > 0 else 0
         notes.append(RawNote(on / sr, end / sr, freq_to_midi(f), min(1.0, rms / (peak * 0.5))))
         if (start > 0 and end - start <= lead and len(notes) > 1
@@ -990,6 +1007,62 @@ def detect_mono(y, sr, min_hz: Optional[float] = None, bands: bool = False,
     return notes
 
 
+def _band_energy(chunk, sr, freqs) -> List[float]:
+    """Spectral energy of chunk within half a semitone of each frequency
+    (Hann window, zero-padded to at least 8192 points)."""
+    seg = np.asarray(chunk, dtype=np.float64)
+    n = 1 << int(np.ceil(np.log2(max(len(seg), 8192))))
+    power = np.abs(np.fft.rfft(seg * np.hanning(len(seg)), n)) ** 2
+    hz = np.fft.rfftfreq(n, 1.0 / sr)
+    half = 2.0 ** (0.5 / 12.0)
+    return [float(power[(hz >= f / half) & (hz <= f * half)].sum()) for f in freqs]
+
+
+def _fill_fundamental(chunk, sr, f: float, own_min: float, steps: int = 2) -> float:
+    """f, or f moved up by octaves while the audio has under own_min of
+    the next octave's energy at f itself. Two tones a fifth or a major
+    third apart (a bass A2 under a pad E3 leaking into the bass band) add
+    up to a waveform that repeats at their common sub-harmonic (A1, which
+    nothing plays), and the autocorrelation reads that period: a
+    'missing fundamental'. A played note has energy at its own f0 (bass
+    notes on g2-g7, both renderers: at least 0.089 of the octave's; the
+    g4 ghosts at most 0.021)."""
+    if len(chunk) < 2048:
+        return f
+    for _ in range(steps):
+        own, octave = _band_energy(chunk, sr, (f, 2.0 * f))
+        if octave <= 0 or own >= own_min * octave or 2.0 * f >= sr / 4:
+            break
+        f *= 2.0
+    return f
+
+
+def _segment_pitch_low(chunk, sr, f: float, min_hz: Optional[float] = None,
+                       octave_ratio: float = 0.9, own_min: float = 0.0) -> float:
+    """f, or the lowest of the readings at _segment_pitch's three probe
+    points when it lies an octave (or two) under f: the median followed
+    the part of the note that read an octave up. own_min: a lower reading
+    is taken only when the chunk has at least this share of its octave's
+    energy at it (an octave-down ghost has next to none)."""
+    from audio_transcribe import _detect_pitch_autocorrelation
+    frame = min(2048, len(chunk))
+    if frame < 256:
+        return f
+    low = f
+    for p in np.linspace(0, max(0, len(chunk) - frame), num=3, dtype=int):
+        g = _detect_pitch_autocorrelation(chunk[p:p + frame], sr, min_hz, octave_ratio)
+        if g is None or g >= low:
+            continue
+        semis = 12.0 * np.log2(f / g)
+        if round(semis / 12.0) >= 1 and abs(semis - 12.0 * round(semis / 12.0)) <= 0.5:
+            if own_min > 0:
+                own, octave = _band_energy(chunk, sr, (g, 2.0 * g))
+                if octave > 0 and own < own_min * octave:
+                    continue
+            low = g
+    return low
+
+
 MONO_PITCH_SPLIT = True   # split a segment where its pitch changes and stays changed
 MONO_SPLIT_MIN = 0.3      # seconds: only segments at least this long are tracked
 MONO_SPLIT_HOP = 1024     # samples between pitch frames (2048-sample frames)
@@ -999,7 +1072,7 @@ MONO_SPLIT_PART = 0.15    # seconds: each part of a split at least this long
 
 
 def _pitch_splits(y, sr, start: int, end: int, min_hz: Optional[float] = None,
-                  octave_ratio: float = 0.9):
+                  octave_ratio: float = 0.9, octave_cuts: bool = True):
     """[(start, end)] of one flux segment split where the f0 moves to a new
     semitone and holds it. The flux segmenter misses a soft attack (a
     SoundFont flute on a Demucs stem: a 69 at 2.4 s inside a 72 held from
@@ -1031,8 +1104,11 @@ def _pitch_splits(y, sr, start: int, end: int, min_hz: Optional[float] = None,
         if mid[i] is not None and j - i >= MONO_SPLIT_HOLD:
             runs.append((i, j, mid[i]))
         i = j
+    # octave_cuts False: a move by whole octaves is the same note read
+    # through a different partial, not a new note
     cuts = [(max(start, pos[a[1]] - 1024), a[2], b[2]) for a, b in zip(runs, runs[1:])
-            if a[2] != b[2] and b[0] - a[1] <= MONO_SPLIT_GAP]
+            if a[2] != b[2] and b[0] - a[1] <= MONO_SPLIT_GAP
+            and (octave_cuts or (a[2] - b[2]) % 12 != 0)]
     # a segment that starts at a note change (the flux segment starts half
     # a frame early) or ends at one reads the neighbouring note for a few
     # frames: a part shorter than MONO_SPLIT_PART at the segment's start
@@ -1066,11 +1142,20 @@ MONO_BAND_MIN_RMS = 0.15  # the bass band needs this share of the mix RMS
 MONO_BASS_ALT_HZ = 140.0  # second, lower bass band (0: off): reads the bass under a low chord tone
 MONO_BASS_ALT_MAX_HZ = 133.0  # ... and its f0 wins only under this (C3)
 MONO_BASS_PITCH_SKIP = 0.12  # seconds of a bass-band segment's attack the f0 reading skips (a kick)
+MONO_BASS_OWN_MIN = 0.04  # bass band: an f0 with under this share of its octave's energy reads an octave up (0: off)
+MONO_BASS_OCTAVE_HOLD = True  # bass band: an octave jump inside a held note keeps the lower reading
 MONO_BAND_HARM = 3.5      # high-pass corner of the lead band: this many times the median bass f0
 MONO_BAND_MIN_HZ = 200.0  # ... and at least this
 MONO_BAND_FLOOR = 0.7     # lowest f0 read in the lead band, as a share of its corner
 MONO_BAND_OVERLAP = 0.5   # share of lead-band notes that must sound over a bass-band note
 MONO_LEAD_OCTAVE = 0.9    # lead band: autocorrelation share at which the higher octave wins
+MONO_LEAD_CORNERS = (1.3, 1.7, 2.2)  # lead band: also read from these multiples of the corner (empty: off)
+MONO_LEAD_LEAP = 5        # a step wider than this many semitones counts as a line error
+MONO_STEM_BASS_PITCH_SKIP = 0.12  # mono, bass stem: seconds of each segment's attack the f0 reading skips (0: off)
+MONO_STEM_BASS_HOLD = False     # mono, bass stem: octave hold (detect_mono octave_hold)
+MONO_STEM_BASS_HOLD_OWN = 0.0   # ... the lower reading's own share of its octave's energy (0: no gate)
+MONO_STEM_BASS_HOLD_CUTS = False  # ... still split segments at an octave change
+MONO_LEAD_TOL = 0.2     # lead band: the lowest corner scoring within this share of the best wins
 
 
 def _mono_bands(y, sr) -> Optional[List[RawNote]]:
@@ -1095,11 +1180,20 @@ def _mono_bands(y, sr) -> Optional[List[RawNote]]:
         return None
     alt = lowpass(y, sr, MONO_BASS_ALT_HZ) if MONO_BASS_ALT_HZ > 0 else None
     low = [n for n in detect_mono(yl, sr, y_alt=alt, alt_range=(0.0, MONO_BASS_ALT_MAX_HZ),
-                                  pitch_skip=MONO_BASS_PITCH_SKIP)
+                                  pitch_skip=MONO_BASS_PITCH_SKIP, own_min=MONO_BASS_OWN_MIN,
+                                  octave_hold=MONO_BASS_OCTAVE_HOLD)
            if n.midi <= BASS_MAX_MIDI + 2]
     if len(low) < 4:
         return None
-    high = _lead_band(y, sr, low)
+    # the lead band's corner comes from the bass read without the octave
+    # hold: the hold drops the octave-up tails of fading notes, which moves
+    # the median on an even count (g3 sf2: 45 to 44, lead F1 0.448 to 0.377)
+    corner = low
+    if MONO_BASS_OCTAVE_HOLD:
+        corner = [n for n in detect_mono(yl, sr, y_alt=alt, alt_range=(0.0, MONO_BASS_ALT_MAX_HZ),
+                                         pitch_skip=MONO_BASS_PITCH_SKIP, own_min=MONO_BASS_OWN_MIN)
+                  if n.midi <= BASS_MAX_MIDI + 2]
+    high = _lead_band(y, sr, corner)
     if not high:
         return None
     over = sum(any(l.onset < h.offset and h.onset < l.offset for l in low) for h in high)
@@ -1114,8 +1208,53 @@ def _lead_band(y, sr, bass: List[RawNote]) -> List[RawNote]:
     corner (see _mono_bands)."""
     med = float(np.median([n.midi for n in bass]))
     fc = max(MONO_BAND_MIN_HZ, MONO_BAND_HARM * 440.0 * 2.0 ** ((med - 69) / 12.0))
-    return detect_mono(highpass(y, sr, fc), sr, min_hz=MONO_BAND_FLOOR * fc,
+    lead = detect_mono(highpass(y, sr, fc), sr, min_hz=MONO_BAND_FLOOR * fc,
                        octave_ratio=MONO_LEAD_OCTAVE)
+    if not MONO_LEAD_CORNERS or len(lead) < 3:
+        return lead
+    # a chord part over the corner (g4's strums, C4-F4, under a lead at
+    # E5-E6) owns the band: the one-f0 reader follows the chord tones and
+    # jumps between them. The band is read again from higher corners and
+    # each reading is scored: (loudness / loudest reading) ** 2 times
+    # (1 - share of leaps over MONO_LEAD_LEAP semitones). Loudness is the
+    # median CQT level of a reading's notes in the input: a band above
+    # the lead reads its upper partials (3rd harmonic and up), which are
+    # much quieter than the lead itself; a chord part makes the line
+    # leap between its tones. The lowest corner whose score is within
+    # MONO_LEAD_TOL of the best wins: higher corners also drop the lead's
+    # lowest notes, so a near tie goes to the lower band.
+    _sal, semi, fps = cqt_salience(y, sr)
+
+    def loud(notes):
+        vals = []
+        for n in notes:
+            i = n.midi - 21
+            if 0 <= i < semi.shape[1]:
+                a = int(n.onset * fps)
+                b = max(a + 1, int(n.offset * fps))
+                seg = semi[a:b, i]
+                if len(seg):
+                    vals.append(float(np.median(seg)))
+        return float(np.median(vals)) if vals else 0.0
+
+    def smooth(notes):
+        return 1.0 - float(np.mean(np.abs(np.diff([n.midi for n in notes])) > MONO_LEAD_LEAP))
+
+    reads = [lead]
+    for k in MONO_LEAD_CORNERS:
+        fh = k * fc
+        alt = detect_mono(highpass(y, sr, fh), sr, min_hz=MONO_BAND_FLOOR * fh,
+                          octave_ratio=MONO_LEAD_OCTAVE)
+        if len(alt) >= 3:
+            reads.append(alt)
+    levels = [loud(r) for r in reads]
+    top_level = max(levels)
+    if top_level <= 0:
+        return lead
+    scores = [(lv / top_level) ** 2 * smooth(r) for r, lv in zip(reads, levels)]
+    best = max(scores)
+    # reads are in corner order: the first within the tolerance is the lowest
+    return next(r for r, s in zip(reads, scores) if s >= (1.0 - MONO_LEAD_TOL) * best)
 
 
 MONO_MERGE = True         # join same-pitch segments with no level dip between them
@@ -1429,7 +1568,7 @@ def detect_drums(y: np.ndarray, sr: int, pieces: str = "full", onset_audio=None,
     if DRUM_COMPRESS != 1.0:
         w0 = w0 ** DRUM_COMPRESS
         w0 = w0 / w0.sum(axis=0, keepdims=True)
-    w, ht = _nmf(v ** DRUM_COMPRESS, w0, adapt_from=15 if DRUM_ADAPT else 10 ** 9)
+    _w, ht = _nmf(v ** DRUM_COMPRESS, w0, adapt_from=15 if DRUM_ADAPT else 10 ** 9)
     h = np.stack([ht[cls == k].sum(axis=0) for k in range(len(_DRUM_COMPONENTS))])
     level = h.sum(axis=1)
     hits = []
@@ -2384,7 +2523,16 @@ def transcribe_stems(stems: dict, method: str = "auto", tempo_bpm: Optional[floa
             # method can split the bass and lead bands (MONO_BANDS)
             method_used, raw_other = detect_notes(ys["other"], sr, method, mix=not bass_from_stem)
         if bass_from_stem:
-            method_b, rb = detect_notes(ys["bass"], sr, method)
+            if method == "mono" and MONO_STEM_BASS_PITCH_SKIP > 0:
+                # the bass stem keeps the kick's attack: the f0 reading
+                # skips it, as on the mix's bass band (g6 synth stems: an
+                # octave-up first frame split re-played notes)
+                method_b, rb = method, detect_mono(
+                    ys["bass"], sr, pitch_skip=MONO_STEM_BASS_PITCH_SKIP,
+                    octave_hold=MONO_STEM_BASS_HOLD, hold_own=MONO_STEM_BASS_HOLD_OWN,
+                    hold_cuts=MONO_STEM_BASS_HOLD_CUTS)
+            else:
+                method_b, rb = detect_notes(ys["bass"], sr, method)
             raw_bass = _monophonic([r for r in rb if r.midi <= BASS_STEM_MAX_MIDI], low=True)
             method_used = method_used if raw_other else method_b
             if method == "mono" and MONO_STEM_LEAD_BAND and raw_other and len(raw_bass) >= 4:

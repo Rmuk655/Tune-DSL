@@ -93,7 +93,8 @@ class LexError(Exception):
 
 class Lexer:
     def __init__(self, src: str):
-        self.src = src
+        # CRLF and old Mac CR-only line endings both become "\n"
+        self.src = src.replace("\r\n", "\n").replace("\r", "\n")
         self.pos = 0
         self.line = 1
         self.col = 1
@@ -123,7 +124,7 @@ class Lexer:
         Pattern: [A-G] optional('s'|'b') digit  -- and NOT followed by more ident chars.
         """
         c = self._peek()
-        if c is None or c.upper() not in PITCH_CLASSES:
+        if c is None or c not in PITCH_CLASSES:   # uppercase only (spec 3.1)
             return False
         i = 1
         nxt = self._peek(i)
@@ -140,6 +141,8 @@ class Lexer:
         return True
 
     def tokenize(self):
+        if self.src.startswith("\ufeff"):   # UTF-8 byte order mark (Windows editors)
+            self.pos = 1
         while self.pos < len(self.src):
             c = self._peek()
 

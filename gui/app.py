@@ -36,11 +36,16 @@ EXAMPLES_DIR = os.path.join(APP_ROOT, "..", "examples")
 OUTPUT_DIR = tempfile.mkdtemp(prefix="tunedsl_gui_")
 
 app = Flask(__name__)
+# Uploads (reference audio) and JSON bodies: refuse anything over 64 MiB
+# with 413 instead of reading it into memory.
+app.config["MAX_CONTENT_LENGTH"] = 64 * 1024 * 1024
 
 
 def compile_source(source: str, backend: str):
     """Runs the full pipeline; returns (result, error_message).
     error_message is None on success."""
+    if not isinstance(source, str):
+        return None, "Error: source must be a string"
     try:
         program = parse(source)
         result = analyze(program)
@@ -64,7 +69,7 @@ def list_examples():
     if os.path.isdir(EXAMPLES_DIR):
         for fname in sorted(os.listdir(EXAMPLES_DIR)):
             if fname.endswith(".tune"):
-                with open(os.path.join(EXAMPLES_DIR, fname)) as f:
+                with open(os.path.join(EXAMPLES_DIR, fname), encoding="utf-8") as f:
                     examples[fname] = f.read()
     return jsonify(examples)
 
@@ -72,6 +77,8 @@ def list_examples():
 @app.route("/api/compile", methods=["POST"])
 def api_compile():
     data = request.get_json(force=True)
+    if not isinstance(data, dict):
+        return jsonify({"ok": False, "error": "request body must be a JSON object"}), 400
     source = data.get("source", "")
     backend = data.get("backend", "python")
     renderer = data.get("renderer", "synth")
@@ -187,6 +194,8 @@ def api_audio(filename):
 @app.route("/api/export-midi", methods=["POST"])
 def api_export_midi():
     data = request.get_json(force=True)
+    if not isinstance(data, dict):
+        return jsonify({"ok": False, "error": "request body must be a JSON object"}), 400
     source = data.get("source", "")
 
     result, error = compile_source(source, "python")
@@ -224,7 +233,12 @@ def api_transcribe():
         return jsonify({"ok": False, "error": "empty filename"}), 400
 
     tempo = request.form.get("tempo")
-    tempo_bpm = float(tempo) if tempo else None
+    try:
+        tempo_bpm = float(tempo) if tempo else None
+    except ValueError:
+        tempo_bpm = float("nan")   # rejected just below
+    if tempo_bpm is not None and not 1.0 <= tempo_bpm <= 2400.0:   # also rejects nan
+        return jsonify({"ok": False, "error": "tempo must be a number between 1 and 2400"}), 400
     waveform = request.form.get("waveform", "sine")
 
     token = uuid.uuid4().hex
@@ -253,7 +267,7 @@ def api_compare():
     src/audio_compare.py's module docstring for what the returned numbers
     mean (a correlation heuristic, not a perceptual judgment)."""
     actual_token = request.form.get("actual_token", "")
-    if not actual_token:
+    if not actual_token.isalnum():   # a token, never a path ("../x", "/etc/x")
         return jsonify({"ok": False, "error": "missing 'actual_token' -- compile something first"}), 400
     actual_path = os.path.join(OUTPUT_DIR, f"{actual_token}.wav")
     if not os.path.isfile(actual_path):
@@ -280,7 +294,7 @@ def api_compare():
 INDEX_HTML = None  # set below, loaded from index.html at import time
 _html_path = os.path.join(APP_ROOT, "index.html")
 if os.path.isfile(_html_path):
-    with open(_html_path) as f:
+    with open(_html_path, encoding="utf-8") as f:
         INDEX_HTML = f.read()
 
 

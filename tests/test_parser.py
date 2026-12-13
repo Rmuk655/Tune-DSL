@@ -252,6 +252,15 @@ def test_trailing_stmt_without_final_newline():
     prog = parse("tempo 120")
     assert len(prog.statements) == 1
 
+@pytest.mark.parametrize("src", [
+    "tempo " + "(" * 2000 + "1" + ")" * 2000 + "\n",
+    "tempo " + "-" * 3000 + "1\n",
+    "pattern p {" + " repeat 1 {" * 600 + " note C4 : 1 " + "}" * 600 + " }\n",
+])
+def test_deep_nesting_is_a_parse_error_not_a_crash(src):
+    with pytest.raises(ParseError, match="nested too deeply"):
+        parse(src)
+
 
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

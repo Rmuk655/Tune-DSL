@@ -561,20 +561,150 @@ both renderers (32 runs), before and after these changes:
   (a synthetic test: bass F1 0.0-0.18 with the skip, 0.0-0.33
   without), so this helps short kicks and bass attacks only.
 
+- Missing fundamental in the bass band. The pad's chord tones leak
+  under the 180 Hz low-pass, and a bass note plus a pad tone a fifth or
+  a third above it repeat at their common sub-harmonic (A2 + E3 at A1,
+  F2 + A3 at F1), which the autocorrelation reads for the whole
+  segment. A bass-band reading whose own band holds under
+  `MONO_BASS_OWN_MIN` (0.04) of the energy one octave up moves up an
+  octave (`_fill_fundamental`, up to two steps). Played bass notes on
+  g2-g7 hold at least 0.089, the g4 ghosts at most 0.021. Mix only:
+  Demucs bass stems have weak fundamentals (correct notes down to
+  0.001), so the stem path is left alone.
+- Octave splits on a fading SoundFont bass. The fundamental of a held
+  sf2 bass note fades under its 2nd harmonic, so the pitch tracker cut
+  each held E2 about 0.42 s in, and the E3 tail became an extra note
+  (g6 sf2 at 60 bpm: 16 extras). With `MONO_BASS_OCTAVE_HOLD` a move by
+  whole octaves no longer splits a bass-band segment, and a segment
+  whose probe readings differ by whole octaves keeps the lowest
+  (`_segment_pitch_low`). The lead band's corner is still taken from
+  the bass read without the hold: dropping the octave tails moved the
+  g3 sf2 median from 45 to 44 and its lead F1 from 0.448 to 0.377.
+  Taking the upper median instead cost the g6 rows up to 0.12.
+
+The two fixes, from the 0.870 state: g4 synth mono 0.275 to 0.333
+(bass 0.656 to 0.889), with stems 0.279 to 0.337 (bass 0.677 to 0.918),
+g4 sf2 mono 0.294 to 0.304 (bass 0.829 to 0.914), g6 sf2 mono at 60 and
+85 bpm 0.859 to 0.899, g7 sf2 mono 0.804 to 0.833, g2 sf2 mono 0.877 to
+0.909, g3 sf2 mono 0.447 to 0.459; no row of the 48 mono runs drops (mean
+F1 0.8510 to 0.8568).
+
+- Chord part over the lead band's corner (g4 lead). The corner (about
+  330 Hz) sits under g4's guitar strums (C4-F4), so the one-f0 reader
+  followed the chord tones, not the saw lead at E5-E6 (melody F1 0.03).
+  `_lead_band` first (round 2, replaced by the adaptive choice below)
+  also read the band from a corner `MONO_LEAD_ALT_K` (1.7) times higher and kept that line when its mean step between
+  notes is smaller and it holds at least `MONO_LEAD_ALT_KEEP` (0.7) of
+  the first band's notes. A chord part makes the line jump between its
+  tones; on a lead the first corner reads well, the higher band reads
+  the 3rd harmonic or drops notes (g2, g6 and g7 keep the first corner;
+  g7 synth: 9 notes against 92). g4 synth mono 0.333 to 0.502 (melody
+  0.030 to 0.971), with stems 0.337 to 0.504, g4 sf2 mono 0.304 to 0.381
+  (melody 0.091 to 0.444), with stems 0.255 to 0.315, g3 sf2 mono 0.459
+  to 0.585 (melody 0.448 to 0.844), g3 synth mono 0.520 to 0.544; g3 sf2
+  mono with stems 0.599 to 0.595 is the only loss. Mean F1 over the 48
+  mono runs 0.8568 to 0.8697, melody 0.8603 to 0.9213. The factor has
+  little room: at 1.5 the g6 sf2 lead at 60 bpm picks the higher band
+  (melody 0.85 to 0.14) and g4 synth keeps the chords; at 2.0 g6 synth
+  at 60 bpm drops to 0.0 (g4 sf2 melody would reach 0.47). Tried and
+  dropped: a fixed 520-600 Hz corner (loses g6 and g7); CQT skyline,
+  interval relations, periodicity, band energy, harmonicity and
+  polyphony scores as per-song selectors; a third voice from CQT notes
+  between the bands, gated on polyphony (g4 +0.04-0.07, g6/g7/g2 down
+  to -0.12, and the gate does not separate the songs); a strum detector
+  counting mid-band bins that rise together at a note's onset (wrong
+  g4 reads score lower than right g6 reads).
+- Adaptive lead-band corner (replaces the fixed 1.7). `_lead_band`
+  reads the band at the first corner and at `MONO_LEAD_CORNERS` (1.3,
+  1.7, 2.2) times it, and scores each reading (3 notes or more):
+  (median CQT level of its notes in the input / the loudest reading's)
+  squared, times (1 - share of steps over `MONO_LEAD_LEAP`, 5,
+  semitones). A band above the lead reads its upper partials, which are
+  much quieter than the lead (g6 sf2 at 60 bpm: level 43 at the first
+  corner, 6-14 above it); a chord part makes the line leap (g4 synth
+  first corner: 12 leaps in 38 notes). The lowest corner whose score is
+  within `MONO_LEAD_TOL` (0.2) of the best wins: higher corners also
+  drop the lead's lowest notes (g3 synth: lead F1 0.91 at 1.1-1.2, 0.70
+  at 1.9), so a near tie goes to the lower band. The corners were
+  checked offline on the 40 recorded lead-band calls of the mono eval
+  (raw lead F1 per corner, 0.8 to 2.6): mean 0.900 on the default
+  corners, 0.897 and 0.898 with the corners moved by -0.2 (1.1, 1.5,
+  2.0) and +0.2 (1.5, 1.9, 2.4), against 0.891 for the round-2 rule.
+  One row moves under the shift: g4 sf2 mono picks 1.5 on the -0.2 grid
+  (lead 0.27, 0.45 on the default corners); its 1.5 and 2.0 reads have
+  the same level, leaps and key fit. Eval: g4 sf2 mono with stems
+  0.315 to 0.339 (melody 0.388 to 0.455), g3 synth mono 0.544 to 0.603
+  (melody 0.730 to 0.886), g3 sf2 mono 0.585 to 0.589, with stems 0.595
+  to 0.599; no other row changes. Mean F1 over the 48 mono runs 0.8697
+  to 0.8716, melody 0.9213 to 0.9256. Tried and dropped: counting the
+  notes a higher band lost against the first one as errors (g4 sf2 with
+  stems took 1.3, 0.315 to 0.250); a key-fit factor (fit to the best
+  diatonic scale; it moves g4 sf2 mono to 2.2 on the default corners
+  but to 1.1 on the -0.2 grid); taking the reading that agrees most with
+  the other passing ones (mean 0.879, g7 synth lead 0.74 to 0.15).
+- Bass stem pitch skip. With `--stems`, mono reads the bass stem with
+  `detect_mono(..., pitch_skip=MONO_STEM_BASS_PITCH_SKIP)` (0.12 s, as
+  on the mix's bass band): the stem keeps the kick's attack, and an
+  octave-up first frame split re-played notes. g4 sf2 with stems 0.339
+  to 0.348 (bass 0.667 to 0.676), g6 synth with stems at 85 bpm 0.963
+  to 0.975, at 128 and 150 bpm 0.988 to 1.000; no row drops. Mean F1
+  over the 48 mono runs 0.8716 to 0.8725, bass 0.9605 to 0.9630.
+  Tried and dropped: holding the previous note's octave on the stem bass
+  (g4 sf2 bass 0.68 to 0.88, but g3 lost 0.06: the hold kept octave
+  slips on g3's last sf2 note and on a synth note at 4.5 s).
+  `detect_mono` keeps two switches for this, both off by default:
+  `MONO_STEM_BASS_HOLD_CUTS` (still split a segment where the octave
+  changes) and `MONO_STEM_BASS_HOLD_OWN` (skip a lower reading whose
+  own octave holds less than that share of the energy). Hold plus
+  cuts: g4 sf2 with stems 0.348 to 0.382 (bass 0.676 to 0.704), g3
+  sf2 and g2 sf2 unchanged, but g3 synth with stems 0.613 to 0.601
+  and g6 synth with stems at 174 bpm 1.000 to 0.988, so it fails the
+  no-drop rule. Hold with an energy gate of 0.05 or 0.09 (no cuts):
+  g4 sf2 with stems 0.402 (bass 0.812), but g3 sf2 with stems 0.599
+  to 0.585.
+  The energy gate together with the octave cuts (gate 0.02, 0.05 or
+  0.09, all three the same): g4 sf2 with stems 0.348 to 0.361 but bass
+  0.676 to 0.667, no other row changes, so it fails the no-drop rule
+  too. The hold stays off.
+- Tried and dropped: a top-of-mix factor for the lead corner (to make
+  g4 sf2 mono take 2.2: lead F1 0.451 at the chosen 1.7, 0.611 at
+  2.2). Each reading's score was also multiplied by (0.2 + share of
+  its notes on the band's top pitch) ** 0.5, where a note is on top
+  when its pitch is within a semitone of the highest CQT bin, above
+  the band floor, holding at least 0.3 of the strongest level over the
+  note. On g4 sf2 mono 0.3 of the 1.7 reading's notes are on top (it
+  follows a chord tone under the lead), 0.5 of the 2.2 reading's. On
+  the 40 recorded lead-band calls only g4 sf2 mono moved, on the
+  default corners and with the corners moved by +0.2 (0.432 to 0.563)
+  or -0.2 (unchanged); eval: g4 sf2 mono 0.381 to 0.429, mean F1 over
+  the 48 mono runs 0.8725 to 0.8735, no row lower. But it broke
+  `test_lead_band_keeps_a_clean_lead_on_a_shifted_grid`: a clean lead
+  alone in the band has strong upper partials, so the reading of a
+  partial (MIDI 82 for 64) was on top and won. Counting a note as on
+  top also when the top bin is its own partial (0, 12, 19, 24, 28, 31,
+  34 or 36 semitones up) fixes the test but removes the gain (mean
+  0.8725, no row changes): the g4 lead sits about an octave or a
+  twelfth above the chord tone, so the chord-tone reading is on top
+  too. A factor for the note count of a reading ((n / most notes) **
+  0.5, tolerance 0.1) gave the same picks on the 40 calls on the
+  default corners but lost on the -0.2 corners (mean lead F1 0.8966
+  to 0.8909).
+
+
 | Run | Before | After |
 |---|---|---|
-| mean note F1 (32 runs) | 0.827 | 0.870 |
-| mean melody / bass F1 | 0.839 / 0.912 | 0.844 / 0.953 |
-| g4 synth mono, stems | 0.000 | 0.279 |
-| g4 synth mono (mix) | 0.113 | 0.275 |
-| g4 sf2 mono (mix), note / bass F1 | 0.262 / 0.714 | 0.294 / 0.829 |
+| mean note F1 (32 runs) | 0.827 | 0.892 |
+| mean melody / bass F1 | 0.839 / 0.912 | 0.924 / 0.970 |
+| g4 synth mono, stems | 0.000 | 0.504 |
+| g4 synth mono (mix) | 0.113 | 0.502 |
+| g4 sf2 mono (mix), note / bass F1 | 0.262 / 0.714 | 0.381 / 0.914 |
 | g6 synth mono, 6 tempos | 0.87-0.96 | 0.95-1.00 |
-| g6 sf2 mono at 60 / 85 bpm | 0.811 / 0.826 | 0.859 / 0.859 |
-| g7 sf2 mono | 0.791 | 0.804 |
+| g6 sf2 mono at 60 / 85 bpm | 0.811 / 0.826 | 0.899 / 0.899 |
+| g7 sf2 mono | 0.791 | 0.833 |
 | g7 synth mono, stems | 0.893 | 0.905 |
 | g7 synth mono | 0.863 | 0.836 |
 | g4 drum F1, sf2 / synth | 0.741 / 0.739 | 0.741 / 0.739 |
-| g2 / g3 synth mono (mix, no stems) | 0.917 / 0.513 | 1.000 / 0.520 |
+| g2 / g3 synth mono (mix, no stems) | 0.917 / 0.513 | 1.000 / 0.544 |
 
 g7 synth mono is the one loss. The lead band's high-pass corner is
 `MONO_BAND_HARM` times the median bass pitch. The ghost notes pulled

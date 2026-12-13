@@ -274,7 +274,7 @@ def _setup_messages(info, channel: int, bend_range=None):
     return msgs
 
 
-def _track_chunk(msgs, name=None) -> bytes:
+def _track_chunk(msgs, name=None, end_tick=0) -> bytes:
     body = bytearray()
     if name is not None:
         raw = name.encode("utf-8")
@@ -288,8 +288,10 @@ def _track_chunk(msgs, name=None) -> bytes:
         prev_tick = tick
         body += data
 
-    body += _write_var_len(0)
-    body += bytes([0xFF, 0x2F, 0x00])  # end of track
+    # end of track no earlier than end_tick, so trailing rests keep the
+    # file as long as the audio
+    body += _write_var_len(max(0, end_tick - prev_tick))
+    body += bytes([0xFF, 0x2F, 0x00])
 
     return b"MTrk" + struct.pack(">I", len(body)) + bytes(body)
 
@@ -308,7 +310,8 @@ def export_midi(result: SemanticResult, path: str, ppq: int = PPQ):
         rng = None if drums else ranges.get(track.instrument)
         msgs += _setup_messages(info, channel, rng)
         msgs += _note_messages(track.events, channel, drums, ppq, rng, result.tempo_map)
-        chunks.append(_track_chunk(msgs, track.instrument))
+        end = max((ev.start_beat + ev.duration_beats for ev in track.events), default=0.0)
+        chunks.append(_track_chunk(msgs, track.instrument, int(round(end * ppq))))
 
     if not chunks:
         # no play statements: still produce a minimal valid file with a

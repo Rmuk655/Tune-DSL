@@ -200,6 +200,55 @@ def test_export_midi_uses_v2_writer(client):
     assert mid.tracks[0].name == "lead"
     assert any(m.type == "time_signature" for m in mid.tracks[0])
 
+@pytest.mark.parametrize("route", ["/api/compile", "/api/export-midi"])
+@pytest.mark.parametrize("body", [[1, 2], {"source": 5}])
+def test_malformed_json_bodies_are_400_not_500(client, route, body):
+    r = client.post(route, json=body)
+    assert r.status_code == 400
+    assert json.loads(r.data)["ok"] is False
+
+
+def _tiny_wav_bytes():
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(44100)
+        w.writeframes(b"\x00\x10" * 4410)
+    return buf.getvalue()
+
+
+def test_compare_token_cannot_point_outside_the_output_dir(client, tmp_path):
+    # actual_token is joined onto the server's output dir: a path in it
+    # must not let a request read any .wav elsewhere on disk
+    (tmp_path / "secret.wav").write_bytes(_tiny_wav_bytes())
+    for token in (str(tmp_path / "secret"),
+                  os.path.relpath(str(tmp_path / "secret"), gui_app.OUTPUT_DIR)):
+        r = client.post("/api/compare", data={
+            "actual_token": token,
+            "audio": (io.BytesIO(_tiny_wav_bytes()), "ref.wav"),
+        }, content_type="multipart/form-data")
+        assert r.status_code == 400
+        assert "metrics" not in json.loads(r.data)
+
+
+@pytest.mark.parametrize("tempo", ["abc", "nan", "0", "1e9"])
+def test_transcribe_bad_tempo_is_400(client, tempo):
+    r = client.post("/api/transcribe", data={
+        "tempo": tempo,
+        "audio": (io.BytesIO(_tiny_wav_bytes()), "ref.wav"),
+    }, content_type="multipart/form-data")
+    assert r.status_code == 400
+    assert "tempo" in json.loads(r.data)["error"]
+
+
+def test_oversized_body_is_refused(client, monkeypatch):
+    assert gui_app.app.config["MAX_CONTENT_LENGTH"] is not None
+    monkeypatch.setitem(gui_app.app.config, "MAX_CONTENT_LENGTH", 1000)
+    r = client.post("/api/compile", data=b"{" + b" " * 5000 + b"}",
+                    content_type="application/json")
+    assert r.status_code == 413
+
 
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

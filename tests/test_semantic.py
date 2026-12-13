@@ -370,6 +370,57 @@ def test_nested_velocity_product_is_capped():
     ok = "instrument a = sine\npattern m { note C4 : 1 @ 2 }\nplay a m @ 3\n"
     analyze(parse(ok))
 
+def test_trailing_velocity_zero_note_keeps_the_timeline():
+    # a vel-0 note is never synthesized but still advances time, exactly
+    # like a rest: the song lasts 2 beats, not 1
+    r = analyze(parse("instrument s = sine\npattern p { note C4 : 1  note D4 : 1 @ 0 }\n"
+                      "play s p\n"))
+    ends = [ev.start_beat + ev.duration_beats for ev in r.tracks[0].events]
+    assert max(ends) == 2.0
+    assert [ev.freq_hz is None for ev in r.tracks[0].events] == [False, True]
+
+
+@pytest.mark.parametrize("body, play", [
+    ("repeat 100000000000 { note C4 : 1/64 }", "play s p"),
+    ("repeat 100000000000 { }", "play s p"),
+    ("note C4 : 1/64", "play s p repeat 100000000000"),
+])
+def test_huge_unroll_is_rejected_quickly(body, play):
+    with pytest.raises(SemanticError, match="unroll into more than"):
+        analyze(parse(f"instrument s = sine\npattern p {{ {body} }}\n{play}\n"))
+
+
+def test_exponential_use_chain_is_rejected():
+    src = "instrument s = sine\n" + "".join(
+        f"pattern p{i} {{ use p{i + 1}  use p{i + 1} }}\n" for i in range(30))
+    src += "pattern p30 { note C4 : 1/64 }\nplay s p0\n"
+    with pytest.raises(SemanticError, match="unroll into more than"):
+        analyze(parse(src))
+
+
+def test_huge_song_section_repeat_is_rejected():
+    src = ("instrument s = sine\npattern p { note C4 : 1 }\nsection a { play s p }\n"
+           "song { a repeat 100000000000 }\n")
+    with pytest.raises(SemanticError, match="unroll into more than"):
+        analyze(parse(src))
+
+
+@pytest.mark.parametrize("tail", [
+    "play s p at 100000000000",
+    "play s p repeat 900000",
+    "section a bars 100000000 { play s p }\nsong { a }",
+])
+def test_song_longer_than_an_hour_is_rejected(tail):
+    src = f"instrument s = sine\npattern p {{ note C4 : 1 }}\n{tail}\n"
+    with pytest.raises(SemanticError, match="more than 60 minutes"):
+        analyze(parse(src))
+
+
+def test_huge_note_duration_is_rejected_without_overflow():
+    src = "instrument s = sine\npattern p { note C4 : " + "9" * 200 + " }\nplay s p\n"
+    with pytest.raises(SemanticError, match="more than 60 minutes"):
+        analyze(parse(src))
+
 
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

@@ -66,7 +66,11 @@ def main():
             sample_rate = target
         else:
             sample_rate = sr_e
-        ok = plot_comparison(expected, actual, sample_rate, args.plot)
+        try:
+            ok = plot_comparison(expected, actual, sample_rate, args.plot)
+        except OSError as e:
+            print(f"error: cannot write {args.plot}: {e.strerror or e}", file=sys.stderr)
+            sys.exit(1)
         if ok:
             print(f"\nwrote {args.plot}")
         else:

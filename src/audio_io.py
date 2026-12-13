@@ -37,6 +37,7 @@ class AudioReadError(Exception):
 _WAVE_FORMAT_PCM = 1
 _WAVE_FORMAT_IEEE_FLOAT = 3
 _WAVE_FORMAT_EXTENSIBLE = 0xFFFE
+MAX_WAV_RATE = 1_000_000   # Hz; above any real recording rate (768 kHz)
 
 
 def _parse_riff_wav(path: str):
@@ -111,6 +112,11 @@ def load_wav(path: str):
     tag, n_channels, sample_rate, bits, raw = _parse_riff_wav(path)
     if n_channels < 1:
         raise AudioReadError(f"WAV file {path!r} reports {n_channels} channels")
+    # 0 Hz divides by zero later; GHz rates make resampling to them
+    # allocate gigabytes. Real files stay far below 1 MHz.
+    if not 1 <= sample_rate <= MAX_WAV_RATE:
+        raise AudioReadError(f"WAV file {path!r} reports a sample rate of {sample_rate} Hz "
+                             f"(expected 1 to {MAX_WAV_RATE})")
     samples = _decode_pcm(tag, bits, raw, path)
     samples = samples[: len(samples) - len(samples) % n_channels]
     return samples.reshape(-1, n_channels), int(sample_rate)

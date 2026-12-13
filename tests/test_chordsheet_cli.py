@@ -106,6 +106,22 @@ def test_export_midi_alongside_wav(tmp_path):
     assert midi_out.exists()
     assert midi_out.read_bytes()[:4] == b"MThd"
 
+def test_bad_tempo_is_reported_as_a_sheet_error(tmp_path):
+    sheet = tmp_path / "song.guitar"
+    write_sheet(sheet, "tempo 3000\nC G\n")
+    result = run_cli(str(sheet), "-o", str(tmp_path / "out.wav"))
+    assert result.returncode == 1
+    assert "tempo must be between" in result.stderr
+    assert "internal error" not in result.stderr
+
+
+def test_unwritable_output_errors_cleanly(tmp_path):
+    sheet = tmp_path / "song.guitar"
+    write_sheet(sheet, "C G\n")
+    result = run_cli(str(sheet), "-o", str(tmp_path / "missing" / "out.wav"))
+    assert result.returncode == 1
+    assert "cannot write" in result.stderr and "Traceback" not in result.stderr
+
 
 if __name__ == "__main__":
     import pytest

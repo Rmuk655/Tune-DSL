@@ -69,6 +69,8 @@ MAX_TREMOLO_RATE_HZ = 100.0
 TEMPO_RANGE_BPM = (1.0, 2400.0)          # 2400 bpm = 40 beats a second
 MAX_VELOCITY = 10.0                       # per @ value: +20 dB over full volume
 DEFAULT_STRUM_DELAY_SEC = 0.02
+MAX_UNROLLED_EVENTS = 1_000_000          # per pattern / play after repeat and use unrolling
+MAX_SONG_SEC = 3600.0                     # longest song: one hour
 _MAX_EXACT = Fraction(10) ** 300   # beyond this a duration no longer fits a float
 
 # Every word SemanticResult.features may hold (backends gate on these).
@@ -460,6 +462,7 @@ class _FlatState:
         self.stack = [name]                  # `use` chain, for cycle detection
         self.pitched_line = 0
         self.hit_line = 0
+        self.steps = 0                       # repeat iterations, for the unroll limit
 
 
 def _is_pow2(n: int) -> bool:
@@ -1300,6 +1303,8 @@ class Analyzer:
                 if count != int(count) or count < 0:
                     raise SemanticError("repeat count must be a non-negative integer", stmt.line)
                 for _ in range(int(count)):
+                    st.steps += 1
+                    _check_unrolled(st.steps + len(st.events), stmt.line)
                     self._flatten(stmt.body, st, scale, transpose, vel_mul)
             elif isinstance(stmt, TupletStmt):
                 n = self._eval_int(stmt.n, "tuplet note count", stmt.line, 1)
@@ -1328,6 +1333,7 @@ class Analyzer:
                 st.stack.append(stmt.pattern)
                 self._flatten(self.patterns[stmt.pattern].body, st, scale, tr, vm)
                 st.stack.pop()
+                _check_unrolled(st.steps + len(st.events), stmt.line)
             else:
                 raise SemanticError(f"unexpected pattern-body node {type(stmt).__name__}")
 
@@ -1509,6 +1515,7 @@ class Analyzer:
                 count = 1
                 if item.repeat is not None:
                     count = self._eval_int(item.repeat, "section repeat count", item.line, 0)
+                _check_unrolled(count + len(song_entries), item.line)
                 for _ in range(count):
                     entries = [self._play_entry(p, cursor, transpose) for p in sec.plays]
                     song_entries.extend(entries)
@@ -1696,6 +1703,9 @@ class Analyzer:
             raise SemanticError(f"hit needs a kit instrument; {instrument!r} is "
                                 f"{info.waveform!r} (play at line {line})", tpl.hit_line)
         waveform, attack_sec, release_sec = info.waveform, info.attack_sec, info.release_sec
+        _check_unrolled(repeat * max(1, len(tpl.events)), line)
+        end = start + repeat * tpl.length
+        _check_song_length(tempo_map, end, line)
         events = []
         for rep in range(repeat):
             base = start + rep * tpl.length
@@ -1708,7 +1718,10 @@ class Analyzer:
                 vel = te.vel * vel_mul
                 self._cap_velocity(vel, line)
                 if not vel > 0:
-                    continue                      # DCE (counted once, in note_events)
+                    # DCE (counted once, in note_events); a rest keeps the
+                    # timeline, so a trailing velocity-0 note still counts
+                    events.append(NoteEvent(None, pos, dur, waveform))
+                    continue
                 if te.strum_i:              # the first strum note (0) stays put
                     p, k, d = pos, te.strum_i, te.strum_sec
                     pos = _shift_beat(tempo_map, p, k * d,
@@ -1744,7 +1757,6 @@ class Analyzer:
         _finish_track_events(events, instrument, index, tempo_map)
         if info.is_drums:
             self._feature("kit", self.inst_lines[instrument])
-        end = start + repeat * tpl.length
         return Track(index, instrument, pattern, float(start), transpose, events), end
 
     def analyze(self) -> SemanticResult:
@@ -1764,6 +1776,7 @@ class Analyzer:
 
         tracks: List[Track] = []
         total = song_end
+        _check_song_length(tempo_map, total, self.song.line if self.song is not None else 0)
         for index, entry in enumerate(schedule):
             track, end = self._instantiate(index, entry, tempo_map)
             tracks.append(track)
@@ -1821,6 +1834,19 @@ def humanize_unit(seed: int, track: int, ordinal: int, channel: int) -> float:
     return (h >> 11) * (2.0 / (1 << 53)) - 1.0
 
 
+def _check_unrolled(count, line):
+    if count > MAX_UNROLLED_EVENTS:
+        raise SemanticError(f"repeat and use unroll into more than {MAX_UNROLLED_EVENTS} events", line)
+
+
+def _check_song_length(tempo_map, end_beat, line):
+    # no tempo is above TEMPO_RANGE_BPM[1], so a bound in beats comes first
+    # (it also keeps float() of a huge Fraction from overflowing)
+    if (end_beat > MAX_SONG_SEC * TEMPO_RANGE_BPM[1] / 60.0
+            or _beat_to_sec(tempo_map, float(end_beat)) > MAX_SONG_SEC):
+        raise SemanticError(f"song would last more than {MAX_SONG_SEC / 60:g} minutes", line)
+
+
 def _humanize(events, hum, track, tempo_map):
     """Seeded timing and velocity jitter on one track's sounding events.
     Starts never go below beat 0, and an event never moves before one
@@ -1852,4 +1878,7 @@ def _humanize(events, hum, track, tempo_map):
 
 
 def analyze(program: Program) -> SemanticResult:
-    return Analyzer(program).analyze()
+    try:
+        return Analyzer(program).analyze()
+    except RecursionError:
+        raise SemanticError("expression or pattern nested too deeply") from None

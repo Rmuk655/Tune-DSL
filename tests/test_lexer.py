@@ -1,6 +1,8 @@
 import sys, os
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
+import pytest
+
 from lexer import tokenize, TokType, LexError
 
 
@@ -141,6 +143,28 @@ def test_at_and_effect_tokens():
     assert TokType.EFFECT in types_list
     at_idx = types_list.index(TokType.AT)
     assert toks[at_idx + 1].value == 0.7
+
+def test_lowercase_letter_digit_is_an_identifier_not_a_pitch():
+    # spec 3.1: pitch letters are A-G only, so `b2` / `e1` are names
+    toks = tokenize("instrument b2 = sine\nlet e1 = 3\n")
+    assert toks[1].type == TokType.IDENT and toks[1].value == "b2"
+    assert [t for t in toks if t.value == "e1"][0].type == TokType.IDENT
+
+
+def test_leading_byte_order_mark_is_skipped():
+    toks = tokenize("\ufefftempo 120\n")
+    assert toks[0].type == TokType.TEMPO
+    assert (toks[0].line, toks[0].col) == (1, 1)
+
+
+@pytest.mark.parametrize("eol", ["\r\n", "\r"])
+def test_crlf_and_cr_only_line_endings_parse(eol):
+    from parser import parse
+    from semantic import analyze
+    src = eol.join(["tempo 90", "instrument s = sine", "pattern p { note C4 : 1 }", "play s p", ""])
+    result = analyze(parse(src))
+    assert result.tempo_bpm == 90
+    assert len(result.plays) == 1
 
 
 if __name__ == "__main__":

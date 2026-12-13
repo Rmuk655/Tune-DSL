@@ -112,9 +112,59 @@ def main():
                           "file = 'actual') and print a numeric similarity report -- see "
                           "src/audio_compare.py for exactly what these numbers mean "
                           "(a correlation-based heuristic, not a perceptual judgment)")
+    pol = ap.add_argument_group(
+        "release polish",
+        "post-render stage for every backend and renderer (src/polish.py): reverb "
+        "send, master bus to a loudness target with a true-peak limiter, dithered "
+        "output. Off unless --polish or any option below is given.")
+    pol.add_argument("--polish", action="store_true",
+                     help="polish the render for release: reverb, master (-14 LUFS, "
+                          "-1 dBTP), 16-bit TPDF dither; also turns on --bandlimit")
+    pol.add_argument("--master-preset", choices=["default", "pop", "loud", "clean", "none"],
+                     help="master preset of the polish stage (default: default; 'none' "
+                          "skips the master). A program with its own `master` "
+                          "statement keeps it unless a preset is given here")
+    pol.add_argument("--loudness", type=float, metavar="LUFS",
+                     help="integrated loudness target of the polish master (default -14)")
+    pol.add_argument("--ceiling", type=float, metavar="DBTP",
+                     help="true-peak ceiling of the polish master (default -1)")
+    pol.add_argument("--reverb", type=float, metavar="LEVEL",
+                     help="reverb send level of the polish stage (default 0.25; 0 = off)")
+    pol.add_argument("--reverb-time", type=float, metavar="SEC",
+                     help="reverb decay RT60 in seconds (default 1.8)")
+    pol.add_argument("--reverb-preset", choices=["gs"],
+                     help="'gs': the reverb a GS module gives every channel by default "
+                          "(CC91 = 40, 2.0 s); tinysoundfont (--renderer sf2) applies "
+                          "none. --reverb / --reverb-time still override it")
+    pol.add_argument("--width", type=float, metavar="W",
+                     help="mid/side width of a stereo mix (default 1.3; 1 = unchanged)")
+    pol.add_argument("--tilt", type=float, metavar="AMOUNT",
+                     help="share of the spectral tilt toward -2.5 dB/oct "
+                          "(default 0.5; 0 = off)")
+    pol.add_argument("--bits", type=int, choices=[16, 24],
+                     help="bit depth of the polished WAV (default 16, TPDF dithered)")
+    ap.add_argument("--bandlimit", action="store_true",
+                    help="band-limited (polyBLEP) saw, square and pulse oscillators: "
+                         "far less aliasing on high notes; every backend renders it")
     args = ap.parse_args()
     if args.soundfont:
         args.renderer = "sf2"
+    knobs = (args.master_preset, args.loudness, args.ceiling, args.reverb,
+             args.reverb_time, args.bits, args.reverb_preset, args.width, args.tilt)
+    if any(k is not None for k in knobs):
+        args.polish = True
+    if args.polish:
+        args.bandlimit = True
+    for val, lo, hi, msg in ((args.loudness, -40.0, -3.0, "--loudness must be between -40 and -3 LUFS"),
+                             (args.ceiling, -12.0, 0.0, "--ceiling must be between -12 and 0 dBTP"),
+                             (args.reverb, 0.0, 1.0, "--reverb must be between 0 and 1"),
+                             (args.reverb_time, 0.1, 10.0,
+                              "--reverb-time must be between 0.1 and 10 seconds"),
+                             (args.width, 0.0, 2.0, "--width must be between 0 and 2"),
+                             (args.tilt, 0.0, 1.0, "--tilt must be between 0 and 1")):
+        if val is not None and not lo <= val <= hi:   # also rejects nan
+            print(f"error: {msg}", file=sys.stderr)
+            sys.exit(1)
 
     if not os.path.isfile(args.source):
         print(f"error: no such file: {args.source}", file=sys.stderr)
@@ -127,8 +177,13 @@ def main():
         print(f"error: soundfont not found: {args.soundfont}", file=sys.stderr)
         sys.exit(1)
 
-    with open(args.source, "r") as f:
-        src = f.read()
+    try:
+        with open(args.source, "r", encoding="utf-8-sig") as f:
+            src = f.read()
+    except UnicodeDecodeError as e:
+        print(f"error: {args.source} is not UTF-8 text ({e.reason} at byte {e.start})",
+              file=sys.stderr)
+        sys.exit(1)
 
     out_path = args.output or os.path.splitext(args.source)[0] + ".wav"
 
@@ -150,6 +205,8 @@ def main():
 
     if args.stereo:
         result.stereo = True
+    if args.bandlimit:
+        result.bandlimit = True
 
     if args.backend == "cpp":
         compile_cpp_backend(result, out_path)
@@ -168,10 +225,36 @@ def main():
             samples = ref.render_program(result)
             if result.stereo and samples.ndim == 1:
                 samples = np.stack([samples, samples], axis=1)  # mono render, stereo file
-        write_wav_any(out_path, samples)
+        try:
+            write_wav_any(out_path, samples)
+        except OSError as e:
+            print(f"error: cannot write {out_path}: {e.strerror or e}", file=sys.stderr)
+            sys.exit(1)
         duration = len(samples) / ref.SAMPLE_RATE
         stereo = ", stereo" if samples.ndim == 2 else ""
         print(f"wrote {out_path} ({duration:.2f}s{stereo}, tempo {result.tempo_bpm:.0f} bpm)")
+
+    if args.polish:
+        import polish
+        p = polish.Polish(stereo=bool(args.stereo))
+        if args.reverb_preset == "gs":
+            p.reverb, p.reverb_sec = polish.GS_REVERB_SEND, polish.GS_REVERB_SEC
+        if args.master_preset is not None:
+            p.master, p.master_mode = args.master_preset, "force"
+        for name, attr in (("loudness", "loudness_lufs"), ("ceiling", "ceiling_db"),
+                           ("reverb", "reverb"), ("reverb_time", "reverb_sec"),
+                           ("bits", "bits"), ("width", "width"), ("tilt", "tilt")):
+            if getattr(args, name) is not None:
+                setattr(p, attr, getattr(args, name))
+        try:
+            out = polish.polish_file(out_path, p, getattr(result, "master", None) is not None)
+        except OSError as e:
+            print(f"error: cannot polish {out_path}: {e.strerror or e}", file=sys.stderr)
+            sys.exit(1)
+        import mixing
+        print(f"polished {out_path} ({len(out[0]) / ref.SAMPLE_RATE:.2f}s, "
+              f"{mixing.integrated_lufs(out):.1f} LUFS, "
+              f"{mixing.true_peak_db(out):.1f} dBTP, {p.bits}-bit)")
 
     if args.export_midi:
         from midi_export import export_midi, MidiExportError
@@ -179,6 +262,9 @@ def main():
             export_midi(result, args.export_midi)
         except MidiExportError as e:
             print(f"error: {e}", file=sys.stderr)
+            sys.exit(1)
+        except OSError as e:
+            print(f"error: cannot write {args.export_midi}: {e.strerror or e}", file=sys.stderr)
             sys.exit(1)
         print(f"wrote {args.export_midi} (MIDI)")
 

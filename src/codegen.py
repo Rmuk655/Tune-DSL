@@ -20,9 +20,12 @@ import math
 
 from indian_kit import INDIAN_KIT, kit_recipe, kit_seed
 import mixing
+import reference as ref
 from semantic import SemanticResult, beat_to_sec, has_pitch_mod
 
 WAVEFORM_ID = {"sine": 0, "square": 1, "saw": 2, "triangle": 3, "pulse": 4, "noise": 5}
+# band-limited (polyBLEP) variants, used when result.bandlimit (reference.blep_params)
+BL_WAVEFORM_ID = {"saw": 6, "square": 7, "pulse": 8}
 
 
 class CppBackendError(Exception):
@@ -214,7 +217,7 @@ def _event_row(ev, gain, kit_index, result, sample_rate, mods):
         start, _ = event_sample_range(ev, result, sample_rate)
         amp = ev.velocity * gain
         idx = kit_index.setdefault(kit_voice_key(ev), len(kit_index))
-        return f"    {{ 0.0, 0.0, 1.0, {start}, 0, 0, 0, {amp!r}, 0, 0, {idx}, -1 }},"
+        return f"    {{ 0.0, 0.0, 1.0, {start}, 0, 0, 0, {amp!r}, 0, 0, {idx}, -1, 0.0, 0.0 }},"
     if ev.freq_hz is None:
         return None
     start, n = event_sample_range(ev, result, sample_rate)
@@ -234,11 +237,15 @@ def _event_row(ev, gain, kit_index, result, sample_rate, mods):
     else:
         f0, two_t, slide = 0.0, 1.0, 0
     wid = WAVEFORM_ID[ev.waveform]
+    blep = ref.blep_params(ev, getattr(result, "bandlimit", False), sample_rate)
+    dt, idt = blep if blep is not None else (0.0, 0.0)
+    if blep is not None:
+        wid = BL_WAVEFORM_ID[ev.waveform]
     mod = -1
     if has_pitch_mod(ev):
         mod = _mod_row(ev, n, sample_rate, slide_from, mods)
     return (f"    {{ {float(ev.freq_hz)!r}, {f0!r}, {two_t!r}, {start}, {n}, {attack}, "
-            f"{release}, {amp!r}, {wid}, {slide}, -1, {mod} }},")
+            f"{release}, {amp!r}, {wid}, {slide}, -1, {mod}, {dt!r}, {idt!r} }},")
 
 
 def _bq_row(coeffs):
@@ -543,9 +550,12 @@ struct Ev {
     long release;      // release ramp samples, already clamped to n/2
     double amp;        // velocity * gain
     int wave;          // 0=sine 1=square 2=saw 3=triangle 4=pulse 5=noise
+                       // 6/7/8 = polyBLEP saw/square/pulse
     int slide;         // 1: linear frequency glide freq0 -> freq
     int drum;          // index into kits[], or -1 for a note
     int mod;           // index into mods[] (vibrato / bend), or -1
+    double dt;         // polyBLEP phase step per sample (waves 6-8), else 0
+    double idt;        // 1 / dt
 };
 
 // Pitch movement of one note (reference.mod_phase): offset in semitones
@@ -686,14 +696,39 @@ __attribute__((SYNTH_MATH)) static inline uint32_t hash_u32(uint32_t x) {
     return x;
 }
 
-template <int W> __attribute__((SYNTH_MATH)) inline double wave_sample(double phase, uint32_t idx);
-template <> __attribute__((SYNTH_MATH)) inline double wave_sample<0>(double phase, uint32_t) { return std::sin(2.0 * M_PI * phase); }
-template <> __attribute__((SYNTH_MATH)) inline double wave_sample<1>(double phase, uint32_t) { return 1.0 - 2.0 * std::floor(2.0 * phase); }
-template <> __attribute__((SYNTH_MATH)) inline double wave_sample<2>(double phase, uint32_t) { return 2.0 * phase - 1.0; }
-template <> __attribute__((SYNTH_MATH)) inline double wave_sample<3>(double phase, uint32_t) { return 2.0 * std::fabs(2.0 * phase - 1.0) - 1.0; }
-template <> __attribute__((SYNTH_MATH)) inline double wave_sample<4>(double phase, uint32_t) { return 1.0 - 2.0 * std::min(1.0, std::floor(4.0 * phase)); }
-template <> __attribute__((SYNTH_MATH)) inline double wave_sample<5>(double, uint32_t idx) {
+template <int W> __attribute__((SYNTH_MATH)) inline double wave_sample(double phase, uint32_t idx, double dt, double idt);
+template <> __attribute__((SYNTH_MATH)) inline double wave_sample<0>(double phase, uint32_t, double, double) { return std::sin(2.0 * M_PI * phase); }
+template <> __attribute__((SYNTH_MATH)) inline double wave_sample<1>(double phase, uint32_t, double, double) { return 1.0 - 2.0 * std::floor(2.0 * phase); }
+template <> __attribute__((SYNTH_MATH)) inline double wave_sample<2>(double phase, uint32_t, double, double) { return 2.0 * phase - 1.0; }
+template <> __attribute__((SYNTH_MATH)) inline double wave_sample<3>(double phase, uint32_t, double, double) { return 2.0 * std::fabs(2.0 * phase - 1.0) - 1.0; }
+template <> __attribute__((SYNTH_MATH)) inline double wave_sample<4>(double phase, uint32_t, double, double) { return 1.0 - 2.0 * std::min(1.0, std::floor(4.0 * phase)); }
+template <> __attribute__((SYNTH_MATH)) inline double wave_sample<5>(double, uint32_t idx, double, double) {
     return ((double)hash_u32(idx) / 4294967295.0) * 2.0 - 1.0;
+}
+
+// polyBLEP residual of a unit upward step at phase 0 (reference.poly_blep):
+// the same operations in the same order, selects instead of branches.
+__attribute__((SYNTH_MATH)) static inline double poly_blep(double t, double dt, double idt) {
+    double x1 = t * idt;
+    double a = ((x1 + x1) - x1 * x1) - 1.0;
+    double x2 = (t - 1.0) * idt;
+    double b = ((x2 * x2 + x2) + x2) + 1.0;
+    double r = t > 1.0 - dt ? b : 0.0;
+    return t < dt ? a : r;
+}
+template <> __attribute__((SYNTH_MATH)) inline double wave_sample<6>(double phase, uint32_t, double dt, double idt) {
+    return (2.0 * phase - 1.0) - poly_blep(phase, dt, idt);
+}
+template <> __attribute__((SYNTH_MATH)) inline double wave_sample<7>(double phase, uint32_t, double dt, double idt) {
+    double q = phase + 0.5;
+    q = q - std::floor(q);
+    return ((1.0 - 2.0 * std::floor(2.0 * phase)) + poly_blep(phase, dt, idt)) - poly_blep(q, dt, idt);
+}
+template <> __attribute__((SYNTH_MATH)) inline double wave_sample<8>(double phase, uint32_t, double dt, double idt) {
+    double q = phase + 0.75;
+    q = q - std::floor(q);
+    // + 0.5: zero mean (reference.waveform_sample), no DC step per note
+    return (((1.0 - 2.0 * std::min(1.0, std::floor(4.0 * phase))) + poly_blep(phase, dt, idt)) - poly_blep(q, dt, idt)) + 0.5;
 }
 
 // One note into buf[0, len): phase (plain f*t, or the slide integral
@@ -704,7 +739,7 @@ template <> __attribute__((SYNTH_MATH)) inline double wave_sample<5>(double, uin
 template <int W, int SLIDE>
 __attribute__((noinline, SYNTH_MATH))
 void synth_note(double* __restrict buf, long len, double f, double f0, double two_T,
-                long start, long n, long a, long r, double amp) {
+                long start, long n, long a, long r, double amp, double dt, double idt) {
     // int counters: int -> double converts in vector registers on AVX2,
     // long -> double needs AVX-512 (n is far below 2^31 samples)
     int na = (int)a, nr = (int)r, nn = (int)n;
@@ -714,13 +749,20 @@ void synth_note(double* __restrict buf, long len, double f, double f0, double tw
     int r0 = nn - nr;
     int r_last = nr > 1 ? nn - 1 : -1;
     double df = f - f0;
+    double T = two_T * 0.5;
     int hi = (int)std::min(n, len - start);
     double* __restrict out = buf + start;
     for (int s = 0; s < hi; ++s) {
         double t = (double)s / SAMPLE_RATE;
         double raw = SLIDE ? f0 * t + (df * (t * t)) / two_T : f * t;
         double phase = raw - std::floor(raw);
-        double w = wave_sample<W>(phase, (uint32_t)(start + s));
+        double sdt = dt, sidt = idt;
+        if constexpr (SLIDE && W >= 6) {
+            // band-limited glide: per-sample step f0 + (f-f0)*t/T (reference._mix_events)
+            sdt = std::min((f0 + (df * t) / T) / SAMPLE_RATE, 0.5);
+            sidt = 1.0 / sdt;
+        }
+        double w = wave_sample<W>(phase, (uint32_t)(start + s), sdt, sidt);
         double att = s == a_last ? 1.0 : (double)s * a_step;
         double rel = s == r_last ? 0.0 : (double)(s - r0) * r_step + 1.0;
         double env = s < na ? att : 1.0;
@@ -755,9 +797,16 @@ void synth_mod(double* __restrict buf, long len, const Ev& e, const Mod& m) {
         double base = m.slide ? m.f1 + m.df * u : m.f;
         double fr = base * std::exp2(semis / 12.0);
         double raw = acc;
-        acc = acc + fr / SAMPLE_RATE;
+        double step = fr / SAMPLE_RATE;
+        acc = acc + step;
         double phase = raw - std::floor(raw);
-        double w = wave_sample<W>(phase, (uint32_t)(e.start + s));
+        double sdt = e.dt, sidt = e.idt;
+        if constexpr (W >= 6) {
+            // band-limited: per-sample step (reference.blep_step)
+            sdt = std::min(step, 0.5);
+            sidt = 1.0 / sdt;
+        }
+        double w = wave_sample<W>(phase, (uint32_t)(e.start + s), sdt, sidt);
         double att = s == a_last ? 1.0 : (double)s * a_step;
         double rel = s == r_last ? 0.0 : (double)(s - r0) * r_step + 1.0;
         double env = s < na ? att : 1.0;
@@ -777,6 +826,9 @@ static void synth_mod_dispatch(std::vector<double>& b, const Ev& e) {
         case 3: synth_mod<3>(p, len, e, m); break;
         case 4: synth_mod<4>(p, len, e, m); break;
         case 5: synth_mod<5>(p, len, e, m); break;
+        case 6: synth_mod<6>(p, len, e, m); break;
+        case 7: synth_mod<7>(p, len, e, m); break;
+        case 8: synth_mod<8>(p, len, e, m); break;
     }
 }
 
@@ -785,12 +837,15 @@ static void synth_dispatch(std::vector<double>& b, const Ev& e) {
     double* p = b.data();
     long len = (long)b.size();
     switch (e.wave) {
-        case 0: synth_note<0, SLIDE>(p, len, e.freq, e.freq0, e.two_T, e.start, e.n, e.attack, e.release, e.amp); break;
-        case 1: synth_note<1, SLIDE>(p, len, e.freq, e.freq0, e.two_T, e.start, e.n, e.attack, e.release, e.amp); break;
-        case 2: synth_note<2, SLIDE>(p, len, e.freq, e.freq0, e.two_T, e.start, e.n, e.attack, e.release, e.amp); break;
-        case 3: synth_note<3, SLIDE>(p, len, e.freq, e.freq0, e.two_T, e.start, e.n, e.attack, e.release, e.amp); break;
-        case 4: synth_note<4, SLIDE>(p, len, e.freq, e.freq0, e.two_T, e.start, e.n, e.attack, e.release, e.amp); break;
-        case 5: synth_note<5, SLIDE>(p, len, e.freq, e.freq0, e.two_T, e.start, e.n, e.attack, e.release, e.amp); break;
+        case 0: synth_note<0, SLIDE>(p, len, e.freq, e.freq0, e.two_T, e.start, e.n, e.attack, e.release, e.amp, e.dt, e.idt); break;
+        case 1: synth_note<1, SLIDE>(p, len, e.freq, e.freq0, e.two_T, e.start, e.n, e.attack, e.release, e.amp, e.dt, e.idt); break;
+        case 2: synth_note<2, SLIDE>(p, len, e.freq, e.freq0, e.two_T, e.start, e.n, e.attack, e.release, e.amp, e.dt, e.idt); break;
+        case 3: synth_note<3, SLIDE>(p, len, e.freq, e.freq0, e.two_T, e.start, e.n, e.attack, e.release, e.amp, e.dt, e.idt); break;
+        case 4: synth_note<4, SLIDE>(p, len, e.freq, e.freq0, e.two_T, e.start, e.n, e.attack, e.release, e.amp, e.dt, e.idt); break;
+        case 5: synth_note<5, SLIDE>(p, len, e.freq, e.freq0, e.two_T, e.start, e.n, e.attack, e.release, e.amp, e.dt, e.idt); break;
+        case 6: synth_note<6, SLIDE>(p, len, e.freq, e.freq0, e.two_T, e.start, e.n, e.attack, e.release, e.amp, e.dt, e.idt); break;
+        case 7: synth_note<7, SLIDE>(p, len, e.freq, e.freq0, e.two_T, e.start, e.n, e.attack, e.release, e.amp, e.dt, e.idt); break;
+        case 8: synth_note<8, SLIDE>(p, len, e.freq, e.freq0, e.two_T, e.start, e.n, e.attack, e.release, e.amp, e.dt, e.idt); break;
     }
 }
 

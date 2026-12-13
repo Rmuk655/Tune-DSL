@@ -69,7 +69,7 @@ source.tune -> lexer -> parser -> AST -> semantic analysis
 - **MIDI export** for taking a program's notes into a DAW.
 - A **Flask web GUI** that runs the exact same compiler pipeline as the
   command line.
-- A `pytest` suite of 645 test functions (1043 cases), including sample-level
+- A `pytest` suite of 815 test functions (1356 cases), including sample-level
   numeric diffs between backends.
 
 This is a personal/hackathon project (not a graded team project). See
@@ -164,5 +164,5 @@ TuneDSL/
 │   ├── features/   # one demo per v2 feature
 │   └── eval/       # transcription test scores
 ├── mlir_test/      # standalone MLIR prototypes, verified before embedding
-└── tests/          # pytest suite (645 test functions, one file per module)
+└── tests/          # pytest suite (815 test functions, one file per module)
 ```

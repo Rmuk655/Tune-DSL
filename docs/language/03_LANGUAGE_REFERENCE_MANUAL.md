@@ -314,6 +314,8 @@ front end is entirely backend-agnostic. Select with
 | `vib` / `vibrato`, `bend` curves | ✅ | ✅ | ✅ |
 | `humanize` (resolved in semantic analysis) | ✅ | ✅ | ✅ |
 | `eq`, `compress`, `duck`, `master` (§3.13) | ✅ | ✅ (0 LSB) | ✅ (≤ 3 LSB) |
+| `--bandlimit` (polyBLEP `saw`/`square`/`pulse`, §3.8.1) | ✅ | ✅ (0 LSB) | ✅ (0 LSB) |
+| `--polish` release stage (§3.8.1, runs on the written WAV) | ✅ | ✅ | ✅ |
 | `--renderer sf2` (SoundFont) | ✅ | ❌ error | ❌ error |
 | External toolchain | none (numpy only) | `g++` | `mlir-opt-21`, `mlir-translate-21`, `llc-21`, `gcc` |
 
@@ -331,6 +333,89 @@ bundled example); MLIR keeps its single-buffer path for the others. Only
 with `error: --renderer sf2 is not supported by --backend cpp; use
 --backend python`. The v2 timing features need no backend work: the
 semantic stage resolves them into absolute event times.
+
+### 3.8.1 Release Polish and Band-Limited Oscillators
+
+By default the CLI writes the raw render: peak-normalized to 0.95, no
+loudness target, no room. Two opt-in flags make the output closer to a
+release master. Both are deterministic (same input, same bytes).
+
+`--bandlimit` renders `saw`, `square` and `pulse` with polyBLEP
+(two-sample polynomial band-limited step) corrections at each
+discontinuity. Aliasing (energy off the harmonic series) drops by about
+15 dB: saw C4 -21.4 to -36.2 dB, C7 -12.1 to -27.6 dB re the harmonics;
+square and pulse alike. `sine`, `triangle` and `noise` are unchanged.
+The correction width follows the pitch sample by sample: a fixed note
+uses frequency / sample rate, a `slide` the instantaneous glide
+frequency, a note with `vib` or `bend` the same per-sample step its
+phase adds. With the flag the 25 % `pulse` is also lifted by 0.5 to zero
+mean (it averages -0.5), so its notes no longer start and stop with a
+DC step (a low thump). All three backends render it identically (C++
+and MLIR 0 LSB vs Python). Without the flag the output is bit-identical
+to before.
+
+`--polish` runs a release stage on the written WAV, after any backend or
+renderer (`python`, `cpp`, `mlir`, `--renderer sf2`):
+
+1. Reverb send: send filtered to 180 Hz - 8 kHz, convolved with a
+   synthetic hall (20 ms predelay, 12 early reflections, 3-band
+   decaying tail: lows 1.2x, highs 0.45x the decay time), mixed back at
+   `--reverb` level. Stereo files use a different impulse response per
+   side, so the reverb widens the image. The file grows by the tail.
+   `--reverb-preset gs` uses the send a GS module gives every channel by
+   default (CC91 = 40 of 127, 2.0 s). TuneDSL sends no CC91/CC93, so all
+   channels carry the same send, and tinysoundfont (`--renderer sf2`)
+   applies none; the default chorus send (CC93 = 0) adds nothing.
+2. Tilt EQ: the octave-band levels (63 Hz - 8 kHz) are fitted with a
+   line in dB per octave; a linear-phase FIR tilts the mix `--tilt` of
+   the way toward a -2.5 dB/oct target, a little darker than pink noise
+   (at most 6 dB at either end, pivot 1 kHz). Measured on 3 songs, a
+   flat 0 dB/oct target made polished renders less spectrally similar
+   to the originals than the raw renders; -2.5 keeps them level.
+3. Width: mid/side, side times `--width` (stereo files only). With
+   `--stereo` a mono render becomes stereo first, so reverb and width
+   can open it up.
+4. Master bus (§3.13 `master`, preset `--master-preset`): EQ, glue
+   compression, saturation, then a lookahead true-peak limiter, aimed so
+   the result lands on `--loudness` LUFS (BS.1770 integrated) with true
+   peak at most `--ceiling` dBTP. Peaky material (a bare drum loop) is
+   re-aimed until within 0.2 LU. A program with its own `master`
+   statement keeps it unless `--master-preset` is given; it is only
+   trimmed back under `--ceiling` if reverb and width pushed it over.
+5. 20 ms fade at the end (no end click), then 16-bit TPDF dither (fixed
+   seed) or 24-bit.
+
+Memory: the reverb and tilt convolutions run as block-wise overlap-add,
+and the loudness meter, limiter and true-peak detector work block by
+block. The master front end (EQ, compression, saturation) runs once per
+song; only the limiter part repeats while the loudness is re-aimed. The
+stage peaks at about 3.3 copies of the float64 input.
+
+| Flag | Default | Range | Meaning |
+|---|---|---|---|
+| `--polish` | off | | turn the stage on (also turns on `--bandlimit`) |
+| `--master-preset` | `default` | `default`, `pop`, `loud`, `clean`, `none` | master bus preset; `none` = reverb and fade only |
+| `--loudness` | -14 | -40 to -3 LUFS | integrated loudness target |
+| `--ceiling` | -1 | -12 to 0 dBTP | true-peak ceiling |
+| `--reverb` | 0.25 | 0 to 1 | reverb send level (0 = dry) |
+| `--reverb-time` | 1.8 | 0.1 to 10 s | reverb decay (RT60, mid band) |
+| `--reverb-preset` | none | `gs` | GS default send (40/127, 2.0 s); `--reverb`/`--reverb-time` override |
+| `--tilt` | 0.5 | 0 to 1 | share of the tilt toward -2.5 dB/oct (0 = off) |
+| `--width` | 1.3 | 0 to 2 | mid/side width (1 = unchanged) |
+| `--bits` | 16 | 16, 24 | output word length |
+
+Any of these flags implies `--polish`. `polish.count_clicks` counts
+clicks for tests and measurements: a burst above 6 kHz in a 1 ms frame,
+10 dB over the 20 ms before, gone 2-4 ms later, and not at a musical
+onset (full-band energy rising and staying up), so waveform edges and
+drum attacks do not count. Out-of-range values print
+`error: ...` and exit 1. Example:
+
+```
+python tune.py song.tune -o song.wav --stereo --polish --loudness -16 --reverb 0.25
+```
+
+prints `polished song.wav (12.40s, -16.0 LUFS, -1.4 dBTP, 16-bit)`.
 
 ## 3.9 MIDI Export
 

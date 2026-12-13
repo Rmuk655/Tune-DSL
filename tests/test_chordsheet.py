@@ -152,6 +152,18 @@ def test_tabla_produces_root_only_percussive_hits():
     assert len(events) == 2  # one hit per chord entry, not a full chord
     assert all(ev.waveform == "noise" for ev in events)
 
+@pytest.mark.parametrize("text, msg", [
+    ("tempo 3000\nC G\n", "tempo must be between"),
+    ("tempo 0\nC G\n", "tempo must be between"),
+    ("tempo nan\nC G\n", "tempo must be between"),
+    ("beats_per_chord 0\nC G\n", "beats_per_chord must be at least 1"),
+    ("C:0 G\n", "needs at least 1 beat"),
+    ("C*100000000000\n", "longer than"),
+])
+def test_bad_sheet_values_are_sheet_errors(text, msg):
+    with pytest.raises(ChordSheetError, match=msg):
+        parse_chordsheet(text)
+
 
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

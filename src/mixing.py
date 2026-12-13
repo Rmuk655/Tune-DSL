@@ -384,13 +384,21 @@ def apply_eq(x: np.ndarray, bands, sample_rate: int = SAMPLE_RATE) -> np.ndarray
 def _level(dets, n: int) -> list:
     """Detector level per sample: max |d| over the detector channels,
     0 past a detector's end (a key may be shorter than the stem)."""
+    return _level_array(dets, n).tolist()
+
+
+def _level_array(dets, n: int) -> np.ndarray:
     lvl = None
     for d in dets:
         a = np.zeros(n, dtype=np.float64)
         m = min(n, len(d))
-        a[:m] = np.abs(d[:m])
-        lvl = a if lvl is None else np.maximum(lvl, a)
-    return lvl.tolist()
+        np.abs(d[:m], out=a[:m])
+        lvl = a if lvl is None else np.maximum(lvl, a, out=lvl)
+    assert lvl is not None, "no detector channels"
+    return lvl
+
+
+SCAN_BLOCK = 65536          # per-sample Python loops walk the signal in lists this long
 
 
 def compress_gain(dets, n: int, k: dict) -> np.ndarray:
@@ -403,15 +411,16 @@ def compress_gain(dets, n: int, k: dict) -> np.ndarray:
           otherwise                      -> nslope*over   (0 if over <= 0)
         smoothed y: r > y ? att*y + (1-att)*r : rel*y + (1-rel)*r
         gain = 10^((makeup - y) / 20)"""
-    lvl = _level(dets, n)
+    out = _level_array(dets, n)                  # overwritten in place
     thr, nslope, knee = k["thr"], k["nslope"], k["knee"]
     half_knee, two_knee, lin_lo = k["half_knee"], k["two_knee"], k["lin_lo"]
     att, oma, rel, omr = k["att"], k["oma"], k["rel"], k["omr"]
     makeup, maxgr = k["makeup"], k["maxgr"]
     log10, pw = math.log10, math.pow
-    out = lvl                                    # reuse the list
     y = 0.0
-    for i, a in enumerate(lvl):
+    for b0 in range(0, n, SCAN_BLOCK):
+      blk = out[b0:b0 + SCAN_BLOCK].tolist()
+      for i, a in enumerate(blk):
         if a <= lin_lo:
             r = 0.0
         else:
@@ -427,8 +436,9 @@ def compress_gain(dets, n: int, k: dict) -> np.ndarray:
             y = att * y + oma * r
         else:
             y = rel * y + omr * r
-        out[i] = pw(10.0, (makeup - y) / 20.0)
-    return np.array(out, dtype=np.float64)
+        blk[i] = pw(10.0, (makeup - y) / 20.0)
+      out[b0:b0 + len(blk)] = blk
+    return out
 
 
 def compress(chs, dets, k: dict):
@@ -506,13 +516,13 @@ def _forward_min(x: np.ndarray, w: int) -> np.ndarray:
     pad = np.ones(m, dtype=np.float64)
     pad[:n] = x
     blocks = pad.reshape(-1, w)
-    pre = np.minimum.accumulate(blocks, axis=1).reshape(-1)
-    suf = np.minimum.accumulate(blocks[:, ::-1], axis=1)[:, ::-1].reshape(-1)
-    hi = np.ones(n, dtype=np.float64)
-    idx = np.arange(n) + (w - 1)
-    ok = idx < m
-    hi[ok] = pre[idx[ok]]
-    return np.minimum(suf[:n], hi)
+    suf = np.empty(m, dtype=np.float64)
+    np.minimum.accumulate(blocks[:, ::-1], axis=1, out=suf.reshape(-1, w)[:, ::-1])
+    np.minimum.accumulate(blocks, axis=1, out=blocks)     # prefix minima, in pad
+    k = min(n, m - (w - 1))
+    np.minimum(suf[:k], pad[w - 1:w - 1 + k], out=suf[:k])
+    np.minimum(suf[k:n], 1.0, out=suf[k:n])
+    return suf[:n]
 
 
 TP_BLOCK = 16384                           # tp_level works on blocks of this many samples
@@ -536,20 +546,32 @@ def _tp_block(pad: np.ndarray, kernels, lo: int, hi: int, peak: np.ndarray) -> N
         np.maximum(out, acc, out=out)
 
 
-def tp_level(x: np.ndarray, kernels) -> np.ndarray:
+def tp_level(x: np.ndarray, kernels, into=None) -> np.ndarray:
     """Per sample i: max(|x[i]|, |x(i + p)|) over the interpolated points
     p in TP_PHASES (samples outside the buffer count as 0). Each point is
     a sequential sum over the taps, as the compiled backends compute it.
     The samples are independent, so the work runs block by block with
     the buffers in cache (about 6x faster than whole-array passes); the
-    result does not depend on the block size."""
+    result does not depend on the block size. into: an array of len(x)
+    to max the result into (peak_level over channels)."""
     n = len(x)
     span = 2 * TP_HALF
-    pad = np.zeros(n + span, dtype=np.float64)
-    pad[TP_HALF - 1:TP_HALF - 1 + n] = x
-    peak = np.abs(x)
+    if into is None:
+        peak = np.abs(x)
+    else:
+        peak = into
+        for lo in range(0, n, TP_BLOCK):
+            np.maximum(peak[lo:lo + TP_BLOCK], np.abs(x[lo:lo + TP_BLOCK]),
+                       out=peak[lo:lo + TP_BLOCK])
+    # the zero-padded input is built one block at a time (pad[j] is
+    # x[j - (TP_HALF - 1)], 0 outside x), not as a full copy
     for lo in range(0, n, TP_BLOCK):
-        _tp_block(pad, kernels, lo, min(n, lo + TP_BLOCK), peak)
+        hi = min(n, lo + TP_BLOCK)
+        a = lo - (TP_HALF - 1)
+        blk = np.zeros(hi - lo + span, dtype=np.float64)
+        xa, xb = max(a, 0), min(a + len(blk), n)
+        blk[xa - a:xb - a] = x[xa:xb]
+        _tp_block(blk, kernels, 0, hi - lo, peak[lo:hi])
     return peak
 
 
@@ -557,7 +579,7 @@ def peak_level(chs, kernels) -> np.ndarray:
     """Max over the channels of tp_level: the limiter's detector."""
     peak = tp_level(chs[0], kernels)
     for c in chs[1:]:
-        peak = np.maximum(peak, tp_level(c, kernels))
+        tp_level(c, kernels, into=peak)          # max is exact: same values
     return peak
 
 
@@ -577,42 +599,92 @@ def limit(chs, lk: dict, level=None, gain: float = 1.0):
     if n == 0:
         return [c * gain for c in chs]
     ceiling, la = lk["ceiling"], lk["la"]
-    xs = [c * gain for c in chs]
     if level is None:
         level = peak_level(chs, lk["tp"])
-    peak = level * gain
-    need = np.ones(n, dtype=np.float64)
-    over = peak > ceiling
-    need[over] = ceiling / peak[over]
-    h = _forward_min(need, la).tolist()
+    need = level * gain                       # peak, turned into need in place
+    over = need > ceiling
+    np.divide(ceiling, need, out=need, where=over)
+    need[~over] = 1.0
+    del over
+    h = _forward_min(need, la)
+    del need
     rel, omr = lk["rel"], lk["omr"]
     r = 1.0
-    for i, v in enumerate(h):
-        s = rel * r + omr * v
-        r = v if v < s else s
-        h[i] = r
-    q = np.full(n + la - 1, h[0], dtype=np.float64)
+    for b0 in range(0, n, SCAN_BLOCK):
+        blk = h[b0:b0 + SCAN_BLOCK].tolist()
+        for i, v in enumerate(blk):
+            s = rel * r + omr * v
+            r = v if v < s else s
+            blk[i] = r
+        h[b0:b0 + len(blk)] = blk
+    q = np.empty(n + la - 1, dtype=np.float64)
+    q[:la - 1] = h[0]
     q[la - 1:] = h
-    S = np.cumsum(q)
-    lo = np.zeros(n, dtype=np.float64)
-    lo[1:] = S[:n - 1]
-    g = (S[la - 1:] - lo) / float(la)
-    return [np.minimum(np.maximum(c * g, -ceiling), ceiling) for c in xs]
+    del h
+    S = np.cumsum(q, out=q)
+    del q
+    g = np.empty(n, dtype=np.float64)
+    g[0] = S[la - 1] - 0.0
+    g[1:] = S[la:] - S[:n - 1]
+    del S
+    g /= float(la)
+    out = []
+    for c in chs:
+        y = c * gain
+        y *= g
+        np.maximum(y, -ceiling, out=y)
+        np.minimum(y, ceiling, out=y)
+        out.append(y)
+    return out
 
 
-def tp_trim(chs, lk: dict):
+def tp_trim(chs, lk: dict, inplace: bool = False):
     """The true-peak check after the limiter: tp = max peak_level of the
     output; if tp > tp_ceiling (ceiling - TP_MARGIN_DB) every sample is
     scaled by tp_ceiling / tp. This absorbs the limiter's gain ripple and
-    clip edges, which the detector on its input cannot see."""
+    clip edges, which the detector on its input cannot see. inplace=True
+    scales the given arrays (when the caller owns them)."""
     if len(chs[0]) == 0:
         return chs
     tp = float(peak_level(chs, lk["tp"]).max())
     tpc = lk["tp_ceiling"]
     if tp > tpc:
         s = tpc / tp
-        chs = [c * s for c in chs]
+        if inplace:
+            for c in chs:
+                c *= s
+        else:
+            chs = [c * s for c in chs]
     return chs
+
+
+LUFS_BLOCK_SEGS = 100       # integrated_lufs filters this many segments at a time
+
+
+def _kweighted_segment_sums(c, kw, seg: int, nseg: int) -> np.ndarray:
+    """Sum of the squared K-weighted signal per segment (sequential sums).
+    With scipy's lfilter the two biquads run block by block with their
+    state carried over (the same operations in the same order as one
+    whole-array pass), so a long song needs no full-length copies."""
+    lf = _fast_lfilter()
+    if lf is None:
+        y = biquad(biquad(c, kw[0]), kw[1])[:nseg * seg]
+        np.multiply(y, y, out=y)
+        sq = y.reshape(nseg, seg)
+        return np.cumsum(sq, axis=1, out=sq)[:, -1].copy()
+    c = np.asarray(c, dtype=np.float64)
+    ba = [([k[0], k[1], k[2]], [1.0, k[3], k[4]]) for k in kw]
+    zs = [np.zeros(2), np.zeros(2)]
+    out = np.empty(nseg, dtype=np.float64)
+    step = LUFS_BLOCK_SEGS * seg
+    for s0 in range(0, nseg * seg, step):
+        y = c[s0:min(s0 + step, nseg * seg)]
+        for j, (b, a) in enumerate(ba):
+            y, zs[j] = lf(b, a, y, zi=zs[j])
+        np.multiply(y, y, out=y)
+        sq = y.reshape(-1, seg)
+        out[s0 // seg:s0 // seg + len(sq)] = np.cumsum(sq, axis=1, out=sq)[:, -1]
+    return out
 
 
 def integrated_lufs(chs, sample_rate: int = SAMPLE_RATE) -> float:
@@ -630,11 +702,10 @@ def integrated_lufs(chs, sample_rate: int = SAMPLE_RATE) -> float:
     power = None
     denom = float(4 * seg)
     for c in chs:
-        y = biquad(biquad(c, kw[0]), kw[1])
-        sq = y[:nseg * seg] * y[:nseg * seg]
-        s = np.cumsum(sq.reshape(nseg, seg), axis=1)[:, -1]
+        s = _kweighted_segment_sums(c, kw, seg, nseg)
         z = (((s[:-3] + s[1:-2]) + s[2:-1]) + s[3:]) / denom
         power = z if power is None else power + z
+    assert power is not None, "no channels"
     p = power.tolist()
     log10 = math.log10
     loud = [-0.691 + 10.0 * log10(v) if v > 0.0 else NO_LOUDNESS for v in p]
@@ -764,23 +835,62 @@ def master_bus(chs, master: Master, sample_rate: int = SAMPLE_RATE, volume=None)
     chs = [np.asarray(c, dtype=np.float64) for c in chs]
     if len(chs[0]) == 0:
         return chs
+    return master_back(master_front(chs, master, sample_rate), master, sample_rate, volume)
+
+
+def master_front(chs, master: Master, sample_rate: int = SAMPLE_RATE,
+                 consume: bool = False) -> list:
+    """master_bus up to the loudness gain: trim, eq, multiband, glue
+    compressor, saturation, width. Does not read loudness_lufs or
+    ceiling_db, so a loudness search can run it once. consume=True
+    replaces the channels in the given list as it goes (the caller's
+    arrays are not changed, but the list is), so they can be freed early."""
+    # each step replaces one channel at a time, and works in place on
+    # arrays made here (own), so a long program holds few full copies
+    if not consume:
+        chs = list(chs)
+    own = False
     g0 = loudness_gain(chs, TRIM_LUFS, sample_rate)
     if g0 != 1.0:
-        chs = [c * g0 for c in chs]
+        for i, c in enumerate(chs):
+            chs[i] = c * g0
+        own = True
     if master.eq:
-        chs = [apply_eq(c, master.eq, sample_rate) for c in chs]
+        for i, c in enumerate(chs):
+            chs[i] = apply_eq(c, master.eq, sample_rate)
+        own = True
     if master.multiband is not None:
-        chs = multiband(chs, master.multiband, sample_rate)
+        bands = multiband(chs, master.multiband, sample_rate)
+        assert bands is not None, "multiband preset without bands"
+        chs = bands
+        own = True
     if master.compressor is not None:
-        chs = compress(chs, chs, comp_constants(master.compressor, sample_rate))
+        g = compress_gain(chs, len(chs[0]), comp_constants(master.compressor, sample_rate))
+        for i, c in enumerate(chs):
+            if own:
+                c *= g
+            else:
+                chs[i] = c * g
+        own = True
+        del g
     if master.drive_db > 0.0:
         sk = saturation_constants(master)
         lp = biquad_coeffs(EqBand("lowpass", SAT_LP_HZ), sample_rate)
-        chs = [biquad(saturate(c, sk), lp) for c in chs]
+        for i, c in enumerate(chs):
+            chs[i] = biquad(saturate(c, sk), lp)
     if len(chs) == 2 and master.width != 1.0:
         chs = list(apply_width(chs[0], chs[1], master.width))
+    return chs
+
+
+def master_back(chs, master: Master, sample_rate: int = SAMPLE_RATE, volume=None,
+                level=None):
+    """master_bus from the loudness gain on (chs from master_front): the
+    limiter passes, volume automation and true-peak trim. level is the
+    limiter detector of chs (peak_level), computed when not given."""
     lk = limiter_constants(master, sample_rate)
-    level = peak_level(chs, lk["tp"])
+    if level is None:
+        level = peak_level(chs, lk["tp"])
     g = loudness_gain(chs, master.loudness_lufs, sample_rate)
     out = limit(chs, lk, level, g)
     for _ in range(LOUDNESS_PASSES - 1):
@@ -788,10 +898,11 @@ def master_bus(chs, master: Master, sample_rate: int = SAMPLE_RATE, volume=None)
         if lufs <= NO_LOUDNESS:
             break
         g = g * math.pow(10.0, (master.loudness_lufs - lufs) / 20.0)
+        out = None                                # free it before the next pass
         out = limit(chs, lk, level, g)
     if volume:
         out = [apply_automation(c, volume) for c in out]
-    return tp_trim(out, lk)
+    return tp_trim(out, lk, inplace=True)          # out is made here
 
 
 def key_events(result, duck: Compressor):

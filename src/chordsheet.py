@@ -80,6 +80,9 @@ class ChordSheetError(Exception):
     pass
 
 
+MAX_CHORDS = 100_000   # entries after `*` expansion
+TEMPO_RANGE_BPM = (1.0, 2400.0)   # same bounds as semantic.TEMPO_RANGE_BPM
+
 _CHORD_TOKEN_RE = re.compile(r"^(?P<symbol>[^:*]+)(?:(?P<op>[:*])(?P<num>\d+))?$")
 
 
@@ -100,12 +103,18 @@ def parse_chordsheet(text: str):
                 tempo = float(parts[1])
             except ValueError:
                 raise ChordSheetError(f"line {lineno}: invalid tempo {parts[1]!r}")
+            lo, hi = TEMPO_RANGE_BPM
+            if not lo <= tempo <= hi:
+                raise ChordSheetError(f"line {lineno}: tempo must be between {lo:g} and "
+                                      f"{hi:g} bpm, got {parts[1]!r}")
             continue
         if parts[0] == "beats_per_chord" and len(parts) == 2:
             try:
                 beats_per_chord = int(parts[1])
             except ValueError:
                 raise ChordSheetError(f"line {lineno}: invalid beats_per_chord {parts[1]!r}")
+            if beats_per_chord < 1:
+                raise ChordSheetError(f"line {lineno}: beats_per_chord must be at least 1")
             continue
 
         for token in parts:
@@ -115,6 +124,11 @@ def parse_chordsheet(text: str):
             symbol = m.group("symbol")
             op = m.group("op")
             num = int(m.group("num")) if m.group("num") else None
+            if op == ":" and num == 0:
+                raise ChordSheetError(f"line {lineno}: chord {token!r} needs at least 1 beat")
+            if op == "*" and len(entries) + num > MAX_CHORDS:
+                raise ChordSheetError(f"line {lineno}: {token!r} makes the sheet longer "
+                                      f"than {MAX_CHORDS} chords")
             if op == ":":
                 entries.append((symbol, num))
             elif op == "*":

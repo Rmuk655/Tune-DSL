@@ -1021,4 +1021,9 @@ class Parser:
 
 
 def parse(src: str) -> Program:
-    return Parser(tokenize(src)).parse_program()
+    parser = Parser(tokenize(src))
+    try:
+        return parser.parse_program()
+    except RecursionError:
+        tok = parser.tokens[min(parser.pos, len(parser.tokens) - 1)]
+        raise ParseError("expression or block nested too deeply", tok.line, tok.col) from None
