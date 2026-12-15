@@ -13,7 +13,7 @@ import wave
 import numpy as np
 import pytest
 
-from ast_nodes import TempoRampStmt, TempoStmt
+from ast_nodes import SongDecl, TempoRampStmt, TempoStmt
 from parser import parse, ParseError
 from semantic import (analyze, SemanticError, beat_to_sec, tempo_at, humanize_unit,
                       _sec_to_beat)
@@ -51,12 +51,14 @@ def analytic_sec(b, b0, b1, p0, p1, t0):
 def test_parse_tempo_ramp_over_bars_at():
     stmt = parse("tempo 96 to 120 over 4 bars at bar 9\n").statements[0]
     assert isinstance(stmt, TempoRampStmt)
+    assert stmt.over is not None and stmt.at is not None
     assert stmt.kind == "tempo" and stmt.over[0] == "bars" and stmt.at[0] == "bar"
     assert stmt.until is None and stmt.start is not None
 
 
 def test_parse_tempo_ramp_from_to():
     stmt = parse("tempo 96 to 120 from bar 9 to bar 13\n").statements[0]
+    assert isinstance(stmt, TempoRampStmt) and stmt.at is not None and stmt.until is not None
     assert stmt.at[0] == "bar" and stmt.until[0] == "bar" and stmt.over is None
 
 
@@ -64,6 +66,8 @@ def test_parse_tempo_ramp_from_to():
                                         ("rit", "rit"), ("ritardando", "rit")])
 def test_parse_accel_rit(word, kind):
     stmt = parse(f"{word} to 100 over 8 beats at 16\n").statements[0]
+    assert isinstance(stmt, TempoRampStmt)
+    assert stmt.over is not None and stmt.at is not None
     assert stmt.kind == kind and stmt.start is None and stmt.over[0] == "beats"
     assert stmt.at == ("beat", stmt.at[1])
 
@@ -77,6 +81,7 @@ def test_parse_song_ramp():
     prog = parse(HEAD + "section a bars 1 { play lead q }\n"
                  "song {\n  a\n  rit to 60 over 1 bar\n  a\n}\n")
     song = prog.statements[-1]
+    assert isinstance(song, SongDecl)
     assert any(isinstance(i, TempoRampStmt) and i.kind == "rit" for i in song.items)
 
 
@@ -133,6 +138,7 @@ def test_semantic_errors(body, line, msg):
 def test_step_at_ramp_edges_is_allowed():
     res = compile_src(HEAD + "tempo 100 at bar 3\naccel to 140 over 2 bars at bar 3\n"
                       "tempo 90 at bar 5\nplay lead q repeat 24\n")
+    assert res.tempo_map is not None
     pts = [(p.beat, p.bpm, p.ramp_to) for p in res.tempo_map]
     assert pts == [(0.0, 120.0, None), (8.0, 100.0, 140.0), (16.0, 90.0, None)]
 
@@ -140,6 +146,7 @@ def test_step_at_ramp_edges_is_allowed():
 def test_adjacent_ramps():
     res = compile_src(HEAD + "tempo 100\naccel to 140 over 1 bar at bar 2\n"
                       "rit to 80 over 1 bar at bar 3\nplay lead q repeat 16\n")
+    assert res.tempo_map is not None
     pts = [(p.beat, p.bpm, p.ramp_to) for p in res.tempo_map]
     assert pts == [(0.0, 100.0, None), (4.0, 100.0, 140.0), (8.0, 140.0, 80.0),
                    (12.0, 80.0, None)]
@@ -154,6 +161,7 @@ def test_onsets_match_analytic_integral():
     res = compile_src(RAMP)
     t8 = 8 * 0.6
     t16 = analytic_sec(16, 8, 16, 100.0, 140.0, t8)
+    assert res.tracks is not None
     for ev in res.tracks[0].events:
         b = ev.start_beat
         if b <= 8:
@@ -168,6 +176,7 @@ def test_onsets_match_analytic_integral():
     # whole ramp: 60 L ln(p1/p0) / (p1 - p0) seconds
     assert t16 - t8 == pytest.approx(60 * 8 * math.log(1.4) / 40, rel=1e-14)
     assert res.total_sec == pytest.approx(t16 + 8 * 60.0 / 140.0, rel=1e-14)
+    assert res.features is not None
     assert "tempo_ramp" in res.features
 
 
@@ -175,6 +184,7 @@ def test_rit_and_from_to_form_agree():
     a = compile_src(HEAD + "tempo 120\nrit to 80 over 2 bars at bar 2\nplay lead q repeat 16\n")
     b = compile_src(HEAD + "tempo 120\ntempo 120 to 80 from bar 2 to bar 4\n"
                     "play lead q repeat 16\n")
+    assert a.tracks is not None and b.tracks is not None
     assert [e.start_sec for e in a.tracks[0].events] == [e.start_sec for e in b.tracks[0].events]
     t4 = 2.0
     assert a.tracks[0].events[9].start_sec == pytest.approx(
@@ -194,15 +204,20 @@ def test_equal_start_and_end_is_a_constant_segment():
     a = compile_src(HEAD + "tempo 100\ntempo 90 to 90 over 2 bars at bar 3\n"
                     "play lead q repeat 24\n")
     b = compile_src(HEAD + "tempo 100\ntempo 90 at bar 3\nplay lead q repeat 24\n")
+    assert a.tempo_map is not None
     assert all(p.ramp_to is None for p in a.tempo_map)
+    assert a.tracks is not None and b.tracks is not None
     assert [e.start_sec for e in a.tracks[0].events] == [e.start_sec for e in b.tracks[0].events]
 
 
 def test_programs_without_ramps_have_no_ramp_points():
     res = compile_src(HEAD + "tempo 100\ntempo 80 at bar 2\nplay lead q repeat 8\n")
+    assert res.tempo_map is not None
     assert all(p.ramp_to is None and p.ramp_end is None for p in res.tempo_map)
+    assert res.features is not None
     assert "tempo_ramp" not in res.features
     # step map times stay the exact legacy formula
+    assert res.tracks is not None
     assert res.tracks[0].events[3].start_sec == 3 * (60.0 / 100)
 
 
@@ -210,6 +225,7 @@ def test_over_bars_follows_time_signatures():
     # bar 2 starts at beat 4 (4/4); from bar 3 on bars are 3 beats (3/4)
     res = compile_src(HEAD + "time 3/4 at bar 3\ntempo 100\naccel to 130 over 2 bars at bar 2\n"
                       "play lead q repeat 16\n")
+    assert res.tempo_map is not None
     ramp = [p for p in res.tempo_map if p.ramp_to is not None][0]
     assert (ramp.beat, ramp.ramp_end) == (4.0, 11.0)
 
@@ -217,8 +233,10 @@ def test_over_bars_follows_time_signatures():
 def test_song_ramp_at_cursor():
     res = compile_src(HEAD + "tempo 120\nsection a bars 1 { play lead q repeat 4 }\n"
                       "song {\n  a\n  rit to 60 over 1 bar\n  a\n  a\n}\n")
+    assert res.tempo_map is not None
     pts = [(p.beat, p.bpm, p.ramp_to, p.ramp_end) for p in res.tempo_map]
     assert pts == [(0.0, 120.0, None, None), (4.0, 120.0, 60.0, 8.0), (8.0, 60.0, None, None)]
+    assert res.tracks is not None
     starts = [e.start_sec for e in res.tracks[1].events]
     assert starts[2] == pytest.approx(analytic_sec(6, 4, 8, 120.0, 60.0, 2.0), rel=1e-14)
 
@@ -226,6 +244,7 @@ def test_song_ramp_at_cursor():
 def test_tie_across_ramp_is_timed_by_the_integral():
     res = compile_src("instrument lead = sine\npattern m { rest : 6  note C4 : 2 ~  note C4 : 2 }\n"
                       "tempo 100\naccel to 150 over 1 bar at bar 2\nplay lead m\n")
+    assert res.tracks is not None
     ev = [e for e in res.tracks[0].events if e.freq_hz is not None][0]
     assert ev.duration_beats == 4
     want = analytic_sec(8, 4, 8, 100.0, 150.0, 2.4) + 2 * 0.4 - analytic_sec(6, 4, 8, 100.0,
@@ -236,6 +255,7 @@ def test_tie_across_ramp_is_timed_by_the_integral():
 def test_strum_inside_ramp_keeps_seconds_spacing():
     res = compile_src("instrument g = triangle\npattern s { rest : 5  strum [C4, E4, G4] : 2 "
                       "delay 0.03 }\ntempo 100\naccel to 160 over 2 bars at bar 2\nplay g s\n")
+    assert res.tracks is not None
     starts = [e.start_sec for e in res.tracks[0].events if e.freq_hz is not None]
     assert starts[0] == pytest.approx(analytic_sec(5, 4, 12, 100.0, 160.0, 2.4), rel=1e-14)
     assert starts[1] - starts[0] == pytest.approx(0.03, abs=1e-12)
@@ -246,13 +266,16 @@ def test_humanize_inside_ramp_shifts_by_seconds():
     src = (HEAD + "tempo 100\naccel to 160 over 2 bars at bar 2\n"
            "humanize timing 10 ms seed 7\nplay lead q repeat 12\n")
     res = compile_src(src)
+    assert res.tracks is not None
     events = res.tracks[0].events
     for ordinal, ev in enumerate(events):
         written = float(ordinal)
         shift = 0.010 * humanize_unit(7, 0, ordinal, 0)
         if 4 <= written < 12 and written > 0:
             assert ev.start_sec == pytest.approx(beat_to_sec(res, written) + shift, abs=1e-12)
-    assert compile_src(src).tracks[0].events[5].start_sec == events[5].start_sec
+    again = compile_src(src).tracks
+    assert again is not None
+    assert again[0].events[5].start_sec == events[5].start_sec
 
 
 def test_automation_and_fade_follow_the_ramp():
@@ -261,7 +284,9 @@ def test_automation_and_fade_follow_the_ramp():
                       "fade out 1 bars at bar 4\nplay lead q repeat 24\n")
     t3, t4 = beat_to_sec(res, 8), beat_to_sec(res, 12)
     t5 = beat_to_sec(res, 16)
+    assert res.instrument_info is not None
     assert res.instrument_info["lead"].volume == [(t3, t4, 0.0, -6.0)]
+    assert res.master_volume is not None
     (s0, s1, l0, l1), = res.master_volume
     assert (l0, l1) == (0.0, None)
     assert s0 == pytest.approx(t4, abs=1e-12) and s1 == pytest.approx(t5, abs=1e-12)
@@ -337,6 +362,7 @@ def diff_max(path_a, path_b):
 
 def test_parity_program_uses_ramps():
     res = compile_src(PARITY_SRC)
+    assert res.tempo_map is not None
     assert sum(p.ramp_to is not None for p in res.tempo_map) == 2
     assert not res.stereo
 
@@ -372,6 +398,8 @@ def test_mlir_matches_reference(tmp_path):
 def test_feature_example_compiles():
     with open(os.path.join(REPO, "examples", "features", "tempo_ramp.tune")) as f:
         res = compile_src(f.read())
+    assert res.features is not None
     assert "tempo_ramp" in res.features
+    assert res.tempo_map is not None
     assert any(p.ramp_to is not None and p.ramp_to > p.bpm for p in res.tempo_map)
     assert any(p.ramp_to is not None and p.ramp_to < p.bpm for p in res.tempo_map)

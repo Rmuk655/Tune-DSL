@@ -1,0 +1,27 @@
+# Feature demo: compile-time if / else. Conditions use numbers, pitches,
+# top-level lets, pattern parameters and loop variables; the chosen branch
+# replaces the block before analysis.
+let with_fill = 1
+let key_up = 0
+tempo 112
+
+instrument lead = sine
+instrument bass = triangle
+
+pattern bar_of(root, bar) {
+  note root : 1/2
+  if bar == 4 { note G4 : 1/4  note A4 : 1/4 }
+  else if root == C3 { note G3 : 1/2 }
+  else { note root : 1/2 @ 0.6 }
+}
+
+section verse {
+  play lead bar_of(E4, 1)
+  play lead bar_of(D4, 4) at bar 2
+  if with_fill { play bass bar_of(C3, 1) } else { play bass bar_of(C3, 2) }
+}
+
+song {
+  verse
+  if key_up > 0 { verse transpose 2 } else { verse }
+}

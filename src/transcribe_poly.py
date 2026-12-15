@@ -708,6 +708,8 @@ def detect_basic_pitch(y, sr, onset_notes_only: bool = False,
                         melodia=not onset_notes_only)
     if BACKTRACK_ONSETS and not onset_notes_only:
         events = _backtrack_onsets(events, frames, onsets)
+    if RESTRIKE_SPLIT and not onset_notes_only:
+        events = _split_restrikes(events, frames, onsets, y22, times, min_len)
     notes = [RawNote(float(times[a]), float(times[b]), int(m), amp)
              for a, b, m, amp in events]
     # the model emits ~0.1 s blips in the bass register where one bass
@@ -715,7 +717,58 @@ def detect_basic_pitch(y, sr, onset_notes_only: bool = False,
     # note is rarely that short
     notes = [n for n in notes if n.midi >= BASS_MAX_MIDI or n.offset - n.onset > BASS_MIN_SEC]
     notes = _drop_harmonic_ghosts(notes)
+    if REONSET_JOIN and not onset_notes_only:
+        notes = _join_reonsets(notes, y22)
     return sorted(notes, key=lambda r: (r.onset, r.midi))
+
+
+REONSET_JOIN = True        # join a note to the same-pitch note just before it when its pitch's energy does not rise
+REONSET_RISE = 1.02       # ... rise (energy after over before, best within +-3 values of the onset) under this
+REONSET_GAP = 0.08        # seconds: ... and it starts at most this long after the earlier note ends
+REONSET_TOP = True        # ... and no note sounds above it (as RESTRIKE_UNDER_SEMI): top line only
+REONSET_MIN_MIDI = 66     # ... and it is at this MIDI note or higher: the melody register, above the
+                          # g4 guitar (F4); from MIDI 52 or 55 g4 synth chords fell 0.007
+
+
+def _join_reonsets(notes: List[RawNote], y22) -> List[RawNote]:
+    """The decoder restarts a held note when its frame activation wobbles
+    (a SoundFont pad or guitar sustain, a steady synth chord): the second
+    part is a false note. A struck note makes the energy at its own
+    frequency jump (see _split_restrikes); a restart with no jump at all
+    (REONSET_RISE) is joined to the note before it."""
+    y22 = np.asarray(y22, np.float64)
+    energy = {}
+    by_pitch = {}
+    for n in notes:
+        by_pitch.setdefault(n.midi, []).append(n)
+    out = []
+    for m, ns in by_pitch.items():
+        ns.sort(key=lambda n: n.onset)
+        if m < REONSET_MIN_MIDI:
+            out.extend(ns)
+            continue
+        cur = ns[0]
+        for q in ns[1:]:
+            join = False
+            under = REONSET_TOP and any(
+                o.midi > m + RESTRIKE_UNDER_SEMI and (o.midi - m) not in _HARMONICS
+                and o.onset <= q.onset < o.offset for o in notes)
+            if not under and (0 <= q.onset - cur.offset <= REONSET_GAP or q.onset < cur.offset):
+                if m not in energy:
+                    energy[m] = _pitch_energy(y22, m)
+                e = energy[m]
+                j = int(round(q.onset * ANALYSIS_SR / _BP_HOP))
+                ks = range(max(j - 3, 4), min(j + 4, len(e) - 4))
+                rise = max((e[k + 1:k + 4].mean() / max(e[k - 4:k - 1].mean(), 1e-12) for k in ks),
+                           default=np.inf)
+                join = rise < REONSET_RISE
+            if join:
+                cur = RawNote(cur.onset, max(cur.offset, q.offset), m, max(cur.amp, q.amp))
+            else:
+                out.append(cur)
+                cur = q
+        out.append(cur)
+    return out
 
 
 BACKTRACK_ONSETS = True
@@ -757,18 +810,113 @@ def _backtrack_onsets(events, frames, onsets):
     return out
 
 
+RESTRIKE_SPLIT = True     # split a held note where its own pitch is struck again
+RESTRIKE_RISE = 2.0       # energy at the note's pitch after the split over the energy before it
+RESTRIKE_ONSET = 0.45     # ... and the onset posterior of that pitch peaks at least this high there
+RESTRIKE_WIN = 1024       # samples: window of the band-energy reading (hop _BP_HOP)
+RESTRIKE_MIN_MIDI = BASS_MAX_MIDI  # no cut in bass notes (a SoundFont bass decays and re-swells)
+RESTRIKE_UNDER_SEMI = 2   # cut only under a note sounding more than this many semitones higher
+                          # (not at a harmonic): the top line is the melody, whose breath
+                          # swells read as rises (without this g1/g7 sf2 lost 0.010-0.014)
+
+
+def _pitch_energy(y22, midi, win=RESTRIKE_WIN, hop=_BP_HOP):
+    """Energy at one pitch over time: the Hann-windowed DFT at the pitch's
+    exact frequency, one value every `hop` samples (value i centred on
+    sample i * hop)."""
+    f0 = 440.0 * 2 ** ((midi - 69) / 12)
+    n = len(y22)
+    if n < win:
+        return np.zeros(1)
+    z = y22 * np.exp(-2j * np.pi * f0 * np.arange(n) / ANALYSIS_SR)
+    nf = (n - win) // hop + 1
+    idx = np.arange(nf)[:, None] * hop + np.arange(win)[None, :]
+    e = np.abs((z[idx] * np.hanning(win)).sum(1)) ** 2
+    return np.concatenate([np.full(win // 2 // hop, e[0]), e])
+
+
+def _split_restrikes(events, frames, onsets, y22, times, min_len):
+    """Split a decoded note where the same pitch is struck again. The
+    decoder skips an onset peak whose note would be too short (the frame
+    activation dips at a re-strike, then the earlier note bridges the dip
+    with its energy tolerance), so a strummed chord re-struck every half
+    beat reads as one long note per string (g4: 22 of 25 missed guitar
+    notes). A re-strike shows in the audio as a jump of the energy at the
+    note's own frequency (RESTRIKE_RISE over the 3 values before) where
+    the onset head also peaks at that pitch (RESTRIKE_ONSET); a drum hit
+    or another instrument's attack moves the narrow band far less. Only
+    notes inside the texture are cut: not bass notes, not the top line."""
+    energy = {}
+    y22 = np.asarray(y22, np.float64)
+    found = []
+    for a, b, m, amp in events:
+        if b - a <= 3 * min_len or m < RESTRIKE_MIN_MIDI:
+            found.append([])
+            continue
+        if m not in energy:
+            energy[m] = _pitch_energy(y22, m)
+        e = energy[m]
+        f = m - _BP_MIDI_OFFSET
+        cuts = []
+        last = a
+        for i in range(a + min_len + 1, b - min_len):
+            if i - last <= min_len:
+                continue
+            j = int(round(times[i] * ANALYSIS_SR / _BP_HOP))
+            if j < 4 or j + 4 >= len(e):
+                continue
+            rise = e[j + 1:j + 4].mean() / max(e[j - 4:j - 1].mean(), 1e-12)
+            if rise < RESTRIKE_RISE:
+                continue
+            lo, hi = max(i - 2, 0), min(i + 3, len(onsets))
+            k = lo + int(np.argmax(onsets[lo:hi, f]))
+            if onsets[k, f] < RESTRIKE_ONSET or k - last <= min_len or b - k <= min_len:
+                continue
+            cuts.append(k)
+            last = k
+        found.append(cuts)
+    out = []
+    for n, (a, b, m, amp) in enumerate(events):
+        cuts = [k for k in found[n] if any(o[2] > m + RESTRIKE_UNDER_SEMI and o[0] <= k < o[1]
+                                           and (o[2] - m) not in _HARMONICS for o in events)]
+        f = m - _BP_MIDI_OFFSET
+        bounds = [a] + cuts + [b]
+        for s, t in zip(bounds[:-1], bounds[1:]):
+            seg_amp = float(np.mean(frames[s:t, f])) if cuts else amp
+            out.append((s, t, m, seg_amp))
+    return out
+
+
 def _drop_harmonic_ghosts(notes: List[RawNote], ratio: float = 2.0) -> List[RawNote]:
     """Drop a note that starts while a note 12, 19, 24 or 28 semitones lower
     (harmonics 2-5) is sounding at more than `ratio` times its amplitude:
     bright GM timbres (clarinet, saw bass) make basic-pitch report their
-    upper partials as notes. Like the cqt ghost filter, on amplitudes."""
-    keep = []
-    for n in notes:
-        ghost = any((n.midi - m.midi) in _HARMONICS[1:] and m.onset - 0.03 <= n.onset < m.offset
-                    and m.amp > ratio * n.amp for m in notes)
-        if not ghost:
-            keep.append(n)
-    return keep
+    upper partials as notes. Like the cqt ghost filter, on amplitudes.
+    With HG_CHORD_KEEP, a ghost stays when a note that is no ghost starts
+    with it (within HG_CHORD_ONSET) a third or a second away
+    (HG_CHORD_SEMI): a struck triad over the bass puts its root and fifth
+    on the bass's 2nd and 3rd harmonics, and the third next to them
+    shows the chord is played (g3: 18 piano root/fifth notes lost).
+    Both the ghost and its neighbour must lie under the highest note
+    struck with them: a melody note next to a partial is not a chord
+    tone (without this rule g6 sf2 lost up to 0.024 F1)."""
+    ghost = [any((n.midi - m.midi) in _HARMONICS[1:] and m.onset - 0.03 <= n.onset < m.offset
+                 and m.amp > ratio * n.amp for m in notes) for n in notes]
+    if HG_CHORD_KEEP:
+        real = [n for n, g in zip(notes, ghost) if not g]
+
+        def struck(n):
+            co = [c for c in real if abs(c.onset - n.onset) <= HG_CHORD_ONSET]
+            top = max((c.midi for c in co), default=-1)
+            return n.midi < top and any(1 <= abs(c.midi - n.midi) <= HG_CHORD_SEMI
+                                        and c.midi < top for c in co)
+        ghost = [g and not struck(n) for n, g in zip(notes, ghost)]
+    return [n for n, g in zip(notes, ghost) if not g]
+
+
+HG_CHORD_KEEP = True      # keep a harmonic ghost struck with a chord tone next to it
+HG_CHORD_ONSET = 0.03     # seconds: the chord tone starts this close to it
+HG_CHORD_SEMI = 4         # ... and lies at most this many semitones away
 
 
 # -- cqt fallback --
@@ -920,7 +1068,7 @@ def detect_mono(y, sr, min_hz: Optional[float] = None, bands: bool = False,
                 alt_range: Tuple[float, float] = (0.0, 0.0),
                 pitch_skip: float = 0.0, own_min: float = 0.0,
                 octave_hold: bool = False, hold_own: float = 0.0,
-                hold_cuts: bool = False) -> List[RawNote]:
+                hold_cuts: bool = False, probes: int = 3) -> List[RawNote]:
     """The legacy one-f0 segmenter. min_hz: lowest f0 searched.
     octave_ratio: autocorrelation share at which a shorter lag (a higher
     octave) wins over the best one. bands
@@ -941,7 +1089,8 @@ def detect_mono(y, sr, min_hz: Optional[float] = None, bands: bool = False,
     octave takes the lower one (_segment_pitch_low). hold_own: with
     octave_hold, the lower reading needs this share of its octave's
     energy at itself (0: no gate). hold_cuts: with octave_hold, still
-    split a segment at an octave change."""
+    split a segment at an octave change. probes: f0 frames read per
+    segment; over 3, the first (the attack) is dropped."""
     if bands and MONO_BANDS:
         two = _mono_bands(y, sr)
         if two is not None:
@@ -963,7 +1112,8 @@ def detect_mono(y, sr, min_hz: Optional[float] = None, bands: bool = False,
     for start, end in segs:
         chunk = y[start:end]
         ps = start + skip if skip > 0 and end - start - skip >= 2048 else start
-        f, rms = _segment_pitch(chunk[ps - start:], sr, peak, min_hz, octave_ratio)
+        f, rms = _segment_pitch(chunk[ps - start:], sr, peak, min_hz, octave_ratio,
+                                probes=probes, skip_first=probes > 3)
         if f is None:
             continue
         if octave_hold:
@@ -1156,6 +1306,8 @@ MONO_STEM_BASS_HOLD = False     # mono, bass stem: octave hold (detect_mono octa
 MONO_STEM_BASS_HOLD_OWN = 0.0   # ... the lower reading's own share of its octave's energy (0: no gate)
 MONO_STEM_BASS_HOLD_CUTS = False  # ... still split segments at an octave change
 MONO_LEAD_TOL = 0.2     # lead band: the lowest corner scoring within this share of the best wins
+MONO_LEAD_PROBES = 6    # lead band: f0 frames read per segment, the first (attack) dropped (3: the plain reader)
+MONO_STEM_LEAD_PROBES = 3  # ... on the "other" stem (6 there: g4 sf2 stems melody F1 0.455 to 0.194)
 
 
 def _mono_bands(y, sr) -> Optional[List[RawNote]]:
@@ -1202,14 +1354,17 @@ def _mono_bands(y, sr) -> Optional[List[RawNote]]:
     return sorted(low + high, key=lambda r: (r.onset, r.midi))
 
 
-def _lead_band(y, sr, bass: List[RawNote]) -> List[RawNote]:
+def _lead_band(y, sr, bass: List[RawNote], probes: Optional[int] = None) -> List[RawNote]:
     """The one-f0 segmenter on the audio above MONO_BAND_HARM times the
     median f0 of the bass line, searched down to MONO_BAND_FLOOR of that
-    corner (see _mono_bands)."""
+    corner (see _mono_bands). probes: f0 frames per segment
+    (detect_mono; None: MONO_LEAD_PROBES)."""
+    if probes is None:
+        probes = MONO_LEAD_PROBES
     med = float(np.median([n.midi for n in bass]))
     fc = max(MONO_BAND_MIN_HZ, MONO_BAND_HARM * 440.0 * 2.0 ** ((med - 69) / 12.0))
     lead = detect_mono(highpass(y, sr, fc), sr, min_hz=MONO_BAND_FLOOR * fc,
-                       octave_ratio=MONO_LEAD_OCTAVE)
+                       octave_ratio=MONO_LEAD_OCTAVE, probes=probes)
     if not MONO_LEAD_CORNERS or len(lead) < 3:
         return lead
     # a chord part over the corner (g4's strums, C4-F4, under a lead at
@@ -1244,7 +1399,7 @@ def _lead_band(y, sr, bass: List[RawNote]) -> List[RawNote]:
     for k in MONO_LEAD_CORNERS:
         fh = k * fc
         alt = detect_mono(highpass(y, sr, fh), sr, min_hz=MONO_BAND_FLOOR * fh,
-                          octave_ratio=MONO_LEAD_OCTAVE)
+                          octave_ratio=MONO_LEAD_OCTAVE, probes=probes)
         if len(alt) >= 3:
             reads.append(alt)
     levels = [loud(r) for r in reads]
@@ -1272,7 +1427,13 @@ def _merge_mono_splits(y, sr, notes):
     and re-attacks without a deep dip), so only a split within
     MONO_MERGE_MAX of the previous segment start is a merge candidate:
     pulses come every 70-280 ms, re-played notes in the test songs every
-    300 ms or more."""
+    300 ms or more. A later split (MONO_MERGE_RISE_MIN or more after the
+    note start, melody register only) joins too when the level after the
+    segment boundary stays under MONO_MERGE_RISE times the level before
+    it: a SoundFont flute or clarinet held note splits about 0.45 s in
+    with no new attack (g7 sf2 stems: 42 of 50 false melody notes), and a
+    re-played note rises. Repeated eighths 0.3 s apart (g1 synth) are
+    under the 0.32 s minimum."""
     hop = max(1, sr // 200)
     win = max(1, sr // 100)
     rms = np.sqrt(np.convolve(np.asarray(y, dtype=np.float64) ** 2, np.ones(win) / win,
@@ -1291,8 +1452,29 @@ def _merge_mono_splits(y, sr, notes):
                 p.offset = n.offset
                 p.amp = max(p.amp, n.amp)
                 continue
+        elif (MONO_MERGE_RISE > 0 and n.midi == p.midi and n.midi >= MONO_RISE_MIN_MIDI
+              and n.onset - p.offset <= MONO_RISE_GAP
+              and n.onset - p.onset >= MONO_MERGE_RISE_MIN):
+            # a segment's note starts an attack lead after the segment
+            # boundary, where the previous segment ends: compare the level
+            # just before that boundary with the level just after it
+            i = int(p.offset * sr / hop)
+            pre = rms[max(0, i - MONO_RISE_PRE[0]):max(0, i - MONO_RISE_PRE[1])].max(initial=0.0)
+            post = rms[i:i + MONO_RISE_POST].max(initial=0.0)
+            if pre > 0 and post < MONO_MERGE_RISE * pre:
+                p.offset = n.offset
+                p.amp = max(p.amp, n.amp)
+                continue
         out.append(n)
     return out
+
+
+MONO_MERGE_RISE = 1.2     # a later same-pitch split joins when the level after it stays under this times the level before (0: off)
+MONO_MERGE_RISE_MIN = 0.32  # ... and it comes at least this many seconds after the note start
+MONO_RISE_MIN_MIDI = MELODY_MIN_MIDI  # ... and it is at this MIDI note or higher (a re-played bass note decays and re-attacks with no level rise)
+MONO_RISE_GAP = 0.06      # seconds between the previous note end and this onset (the attack lead is 1024 samples)
+MONO_RISE_PRE = (16, 2)   # level-before window: this many 5 ms hops before the split, to this many
+MONO_RISE_POST = 20       # level-after window: this many 5 ms hops after the split
 
 
 MONO_GLIDE_MAX = 0.2      # seconds: a shorter segment can be a note's attack read at a passing pitch (0 = off)
@@ -1952,6 +2134,50 @@ def _drop_sub_octaves(notes: List[QNote]) -> List[QNote]:
     return [q for q in notes if not echo(q)]
 
 
+GHOST_CHORDS = True       # drop a chords part made of the bass's and lead's partials
+GHOST_CHORDS_SHARE = 0.8  # ... when at least this share of its notes sit on a partial
+GHOST_CHORDS_MIN = 4      # ... and at least this many do
+GHOST_CHORD_HARM = (12, 19, 24, 28, 31, 34, 36)   # harmonics 2-8, in semitones
+GHOST_CHORDS_VEL = 0.8    # ... and their median velocity is under this share of the note below
+
+
+def _partial_of(q: QNote, others: List[QNote]) -> Optional[QNote]:
+    """The loudest bass or melody note sounding a harmonic interval below
+    q when q starts, or None."""
+    under = [u for u in others
+             if q.midi - u.midi in GHOST_CHORD_HARM and u.start <= q.start < u.start + u.dur]
+    return max(under, key=lambda u: u.vel) if under else None
+
+
+def drop_ghost_chords(notes: List[QNote]) -> List[QNote]:
+    """A melody-and-bass recording with a bright timbre (a SoundFont
+    clarinet, saw bass or guitar) leaves its upper partials in the chords
+    voice: every such chord note starts while a bass or melody note sounds
+    an octave, a twelfth or another harmonic below it. When at least
+    GHOST_CHORDS_SHARE of the chord notes are like that, there is no chord
+    part, only partials, and those notes are dropped (the rest stay). A
+    real chord part has tones that are not harmonics of the bass or the
+    lead (thirds, sixths, sevenths): the eval songs with chords measure
+    0.30-0.65, the ones without 0.87-1.0. A power-chord part (roots, fifths
+    and octaves over the bass) sits on partials too, but it is played
+    about as loud as the bass: the partials' median velocity is 0.56-0.72
+    of the note under them on every eval song, so the part goes only when
+    that median is under GHOST_CHORDS_VEL."""
+    if not GHOST_CHORDS:
+        return notes
+    others = [q for q in notes if q.voice in ("bass", "melody")]
+    chords = [q for q in notes if q.voice == "chords"]
+    if not chords or not others:
+        return notes
+    under = {id(q): u for q in chords for u in [_partial_of(q, others)] if u is not None}
+    if len(under) < GHOST_CHORDS_MIN or len(under) < GHOST_CHORDS_SHARE * len(chords):
+        return notes
+    ratios = [q.vel / u.vel for q in chords if (u := under.get(id(q))) is not None and u.vel > 0]
+    if ratios and float(np.median(ratios)) >= GHOST_CHORDS_VEL:
+        return notes
+    return [q for q in notes if id(q) not in under]
+
+
 # ---------------------------------------------------------------------------
 # 4b. lead melody from the Deep Salience model (src/melody_salience.py)
 
@@ -2376,6 +2602,8 @@ def transcribe_samples(y: np.ndarray, sr: int, method: str = "auto", tempo_bpm: 
         notes, trip = quantize(raw, beat_times, beats_per_bar, triplets)
         for q in notes:
             q.voice = "chords"
+    if split:
+        notes = drop_ghost_chords(notes)
     return Transcription(method, round(bpm, 1), tuple(time_sig), [(b, round(t, 1)) for b, t in changes],
                          beat_times, raw, notes, trip, source_name, split,
                          melody_source="salience" if ms else "path")
@@ -2539,7 +2767,7 @@ def transcribe_stems(stems: dict, method: str = "auto", tempo_bpm: Optional[floa
                 # one f0 per frame on "other" (chords + lead) reads the
                 # chord's common period, an octave or two under the lead:
                 # read the lead from the band above the bass's harmonics
-                lead = _lead_band(ys["other"], sr, raw_bass)
+                lead = _lead_band(ys["other"], sr, raw_bass, probes=MONO_STEM_LEAD_PROBES)
                 if lead:
                     raw_other = lead
         if lead_from_vocals:
@@ -2645,6 +2873,7 @@ def transcribe_stems(stems: dict, method: str = "auto", tempo_bpm: Optional[floa
             notes += qn
             trip |= t2
     notes.sort(key=lambda q: (q.start, q.midi))
+    notes = drop_ghost_chords(notes)
     qd = quantize_drums(hits, beat_times)
 
     src = {"melody": "vocals" if vocals_as_melody and sig.get("vocals") else "other",

@@ -86,6 +86,7 @@ def api_compile():
     result, error = compile_source(source, backend)
     if error:
         return jsonify({"ok": False, "error": error}), 400
+    assert result is not None
     if renderer == "sf2" and backend in ("cpp", "mlir"):
         return jsonify({"ok": False, "error": f"the SoundFont renderer needs the Python "
                                               f"backend, not {backend}"}), 400
@@ -201,6 +202,7 @@ def api_export_midi():
     result, error = compile_source(source, "python")
     if error:
         return jsonify({"ok": False, "error": error}), 400
+    assert result is not None
 
     from midi_export import export_midi, MidiExportError
     token = uuid.uuid4().hex

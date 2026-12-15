@@ -10,7 +10,8 @@ Grammar (informal, NEWLINE-terminated statements):
                   | pattern_decl | play_stmt | effect_stmt
                   | section_decl | song_decl | humanize_stmt
                   | eq_stmt | compress_stmt | duck_stmt | master_stmt
-                  | automate_stmt | fade_stmt | bus_stmt | send_stmt | NEWLINE
+                  | automate_stmt | fade_stmt | bus_stmt | send_stmt
+                  | ctrl_stmt<stmt> | NEWLINE
     tempo_stmt   := TEMPO expr [pos] NEWLINE | ramp_stmt
     ramp_stmt    := (TEMPO expr | ("accel" | "rit")) "to" expr ramp_tail NEWLINE
     ramp_tail    := "over" expr ("bars" | "beats") [pos] | "from" pos_body "to" pos_body
@@ -45,30 +46,55 @@ Grammar (informal, NEWLINE-terminated statements):
                     ["at" auto_pos] ["on" IDENT] NEWLINE
     bus_stmt     := "bus" IDENT ASSIGN IDENT expr* NEWLINE
     send_stmt    := "send" IDENT "to" IDENT [expr ["dB"]] ["pre"] NEWLINE
-    pattern_decl := PATTERN IDENT LBRACE NEWLINE* pattern_body RBRACE NEWLINE
+    pattern_decl := PATTERN IDENT [params] [with_fx] LBRACE NEWLINE* pattern_body
+                    RBRACE NEWLINE
+    params       := LPAREN [IDENT (COMMA IDENT)*] RPAREN     (distinct names)
     pattern_body := pattern_stmt*
     pattern_stmt := note_stmt | chord_stmt | rest_stmt | repeat_stmt
                   | slide_stmt | strum_stmt | hit_stmt | use_stmt | tuplet_stmt
-    note_stmt    := NOTE PITCH COLON expr note_opt* [TILDE] NEWLINE
+                  | ctrl_stmt<pattern_stmt>
+    pitch        := PITCH | IDENT        (IDENT: a parameter or loop variable)
+    note_stmt    := NOTE pitch COLON expr note_opt* [TILDE] NEWLINE
     note_opt     := AT expr | ("vib" | "vibrato") vib_args | "bend" bend_spec
     bend_spec    := LBRACKET expr COLON expr (COMMA expr COLON expr)* RBRACKET
                   | [PLUS] expr
-    chord_stmt   := CHORD LBRACKET PITCH (COMMA PITCH)* RBRACKET COLON expr
+    chord_stmt   := CHORD LBRACKET pitch (COMMA pitch)* RBRACKET COLON expr
                     [AT expr] [TILDE] NEWLINE
     rest_stmt    := REST COLON expr NEWLINE
     repeat_stmt  := REPEAT expr LBRACE NEWLINE* pattern_body RBRACE NEWLINE
-    slide_stmt   := SLIDE PITCH COLON expr [AT expr] NEWLINE
-    strum_stmt   := STRUM LBRACKET PITCH (COMMA PITCH)* RBRACKET COLON expr
+    slide_stmt   := SLIDE pitch COLON expr [AT expr] NEWLINE
+    strum_stmt   := STRUM LBRACKET pitch (COMMA pitch)* RBRACKET COLON expr
                     ["delay" expr] [AT expr] NEWLINE
     hit_stmt     := "hit" (IDENT | LBRACKET IDENT (COMMA IDENT)* RBRACKET)
                     COLON expr [AT expr] NEWLINE
-    use_stmt     := "use" IDENT ("transpose" expr | AT expr)* NEWLINE
+    use_stmt     := "use" IDENT [args] ("transpose" expr | AT expr)* NEWLINE
     tuplet_stmt  := ("tuplet" expr COLON expr | "triplet") LBRACE pattern_body RBRACE
-    play_stmt    := PLAY IDENT IDENT play_opt* NEWLINE
-    play_opt     := pos | "transpose" expr | REPEAT expr | AT expr
-    section_decl := "section" IDENT ["bars" expr] LBRACE play_stmt* RBRACE
+    play_stmt    := PLAY IDENT IDENT [args] play_opt* NEWLINE
+    play_opt     := pos | "transpose" expr | REPEAT expr | AT expr | with_fx
+    args         := LPAREN [value (COMMA value)*] RPAREN   (one per parameter)
+    value        := PITCH | list | expr
+    list         := LBRACKET value (COMMA value)* RBRACKET
+    with_fx      := "with" IDENT expr* (COMMA IDENT expr*)*    (scoped effects)
+                    On a play, effect args stop at the next play_opt word
+                    (at, transpose, repeat, @, with), so `with` may stand
+                    anywhere among the options; on a pattern, at LBRACE.
+    section_decl := "section" IDENT ["bars" expr] LBRACE section_item* RBRACE
+    section_item := play_stmt | ctrl_stmt<section_item>
     song_decl    := "song" LBRACE song_item* RBRACE
     song_item    := IDENT ("transpose" expr | REPEAT expr)* | tempo_stmt | time_stmt
+                  | ctrl_stmt<song_item>
+
+    Compile-time blocks (expanded away by expand.py before semantic
+    analysis). ctrl_stmt<X> is allowed wherever an X is, and its body
+    holds X items (top-level stmts, pattern_stmts, section or song items):
+    ctrl_stmt<X> := if_stmt<X> | for_stmt<X>
+    if_stmt<X>   := "if" cond block<X> [NEWLINE* "else" (if_stmt<X> | block<X>)]
+    for_stmt<X>  := "for" IDENT "in" (list | expr DOTDOT expr | IDENT) block<X>
+                    (IDENT: a list parameter; a..b counts a, a+1, ..., b-1)
+    block<X>     := LBRACE NEWLINE* (X NEWLINE*)* RBRACE
+    cond         := and_c ("or" and_c)*
+    and_c        := not_c ("and" not_c)*
+    not_c        := "not" not_c | value [(EQ | NE | LT | LE | GT | GE) value]
 
     expr  := term ((PLUS|MINUS) term)*
     term  := factor ((STAR|SLASH) factor)*
@@ -89,6 +115,8 @@ e.g. `at (bar)`.
 concern, not a parser concern.
 """
 
+import difflib
+
 from lexer import Token, TokType, tokenize
 from ast_nodes import (
     Program, TempoStmt, InstrumentDecl, LetStmt, PatternDecl, PlayStmt,
@@ -96,6 +124,7 @@ from ast_nodes import (
     TimeSigStmt, TupletStmt, UseStmt, HitStmt, SectionDecl, SongDecl, SongSection,
     VibratoSpec, BendSpec, HumanizeStmt, EqStmt, CompressStmt, DuckStmt, MasterStmt,
     AutomateStmt, FadeStmt, BusStmt, SendStmt, TempoRampStmt,
+    ListLit, RangeLit, IfStmt, ForStmt,
     Num, Ident, Pitch, BinOp, UnaryOp,
 )
 
@@ -109,6 +138,9 @@ def _tok_desc(tok) -> str:
 RAMP_WORDS = {"accel": "accel", "accelerando": "accel", "rit": "rit", "ritardando": "rit"}
 
 _STMT_END = (TokType.NEWLINE, TokType.EOF, TokType.RBRACE)
+# play option words: never an effect name after `with`
+_PLAY_OPTION_WORDS = frozenset({"at", "transpose", "repeat", "with"})
+_COMPARE = (TokType.EQ, TokType.NE, TokType.LT, TokType.LE, TokType.GT, TokType.GE)
 _PATTERN_STMT_TOKENS = (TokType.NOTE, TokType.CHORD, TokType.REST,
                         TokType.REPEAT, TokType.SLIDE, TokType.STRUM)
 
@@ -118,6 +150,12 @@ class ParseError(Exception):
         super().__init__(f"ParseError at {line}:{col}: {msg}")
         self.line = line
         self.col = col
+
+
+def _did_you_mean(name, candidates) -> str:
+    """"; did you mean 'x'?" naming the closest candidate, or "" when none is close."""
+    close = difflib.get_close_matches(str(name), sorted(candidates), n=1)
+    return f"; did you mean {close[0]!r}?" if close else ""
 
 
 class Parser:
@@ -145,7 +183,9 @@ class Parser:
 
     def _once(self, seen, word, tok):
         if word in seen:
-            raise ParseError(f"option {word!r} given more than once", tok.line, tok.col)
+            hint = ("; list every effect after one `with`, separated by commas: "
+                    "`with lowpass 800, reverb 1 0.3`" if word == "with" else "")
+            raise ParseError(f"option {word!r} given more than once{hint}", tok.line, tok.col)
         seen.add(word)
 
     def _advance(self) -> Token:
@@ -183,7 +223,7 @@ class Parser:
 
     def _at_block_item_start(self) -> bool:
         if self._block == "section":
-            return self._at(TokType.PLAY)
+            return self._at(TokType.PLAY) or self._at_ctrl()
         if self._block == "song":   # a section name, `tempo` or `time`
             return self._at(TokType.TEMPO) or self._at(TokType.IDENT)
         return False
@@ -238,6 +278,9 @@ class Parser:
             return self._parse_bus()
         if self._at_word("send"):
             return self._parse_send()
+        if self._at_ctrl():
+            return self._parse_ctrl(self._parse_stmt)
+        self._ctrl_misuse()
         raise ParseError(
             f"unexpected token {tok.type.name} at top level", tok.line, tok.col
         )
@@ -344,7 +387,8 @@ class Parser:
             else:
                 raise ParseError(
                     f"unexpected {opt.type.name} ({opt.value!r}) in instrument "
-                    f"options (expected envelope, gain, pan, program, tune or vibrato)",
+                    f"options (expected envelope, gain, pan, program, tune or vibrato)"
+                    f"{_did_you_mean(opt.value, ("envelope", "gain", "pan", "program", "tune", "vibrato")) if opt.type == TokType.IDENT else ""}",
                     opt.line, opt.col,
                 )
         self._end_stmt()
@@ -406,7 +450,8 @@ class Parser:
             else:
                 raise ParseError(
                     f"unexpected {opt.type.name} ({opt.value!r}) in humanize "
-                    f"(expected timing, velocity, seed or on <instrument>)", opt.line, opt.col,
+                    f"(expected timing, velocity, seed or on <instrument>)"
+                    f"{_did_you_mean(opt.value, ("timing", "velocity", "seed")) if opt.type == TokType.IDENT else ""}", opt.line, opt.col,
                 )
         if not ({"timing", "velocity"} & seen):
             raise ParseError("humanize needs a timing or a velocity amount", tok.line, tok.col)
@@ -426,23 +471,137 @@ class Parser:
     def _parse_pattern(self):
         tok = self._expect(TokType.PATTERN)
         name = self._expect(TokType.IDENT).value
+        params = []
+        if self._at(TokType.LPAREN):   # `pattern riff(root, vel) { ... }`
+            self._advance()
+            while not self._at(TokType.RPAREN):
+                if params:
+                    self._expect(TokType.COMMA)
+                p = self._expect(TokType.IDENT)
+                if p.value in params:
+                    raise ParseError(f"parameter {p.value!r} given more than once", p.line, p.col)
+                params.append(p.value)
+            self._advance()
+        effects = []
+        if self._at_word("with"):
+            effects = self._parse_with(lambda: self._cur().type in _STMT_END
+                                       or self._at(TokType.LBRACE))
         self._expect(TokType.LBRACE)
         self._skip_newlines()
         body = self._parse_pattern_body()
         self._expect(TokType.RBRACE)
         self._end_stmt()
-        return PatternDecl(name=name, body=body, line=tok.line)
+        return PatternDecl(name=name, body=body, line=tok.line, effects=effects,
+                           params=params)
+
+    def _parse_with(self, at_end):
+        """`with <effect> <args...> ("," <effect> <args...>)*`: effects scoped
+        to one play or one pattern. Arguments run to a comma or `at_end()`."""
+        self._advance()   # 'with'
+        effects = []
+        while True:
+            tok = self._cur()
+            is_option = tok.value in _PLAY_OPTION_WORDS or tok.type == TokType.AT
+            if tok.type != TokType.IDENT or is_option:
+                from semantic import EFFECT_ARITY   # lazy: only to name them
+                what = (f"play option {tok.value!r}" if is_option
+                        else f"{tok.type.name} ({tok.value!r})")
+                raise ParseError(
+                    f"expected an effect name after 'with' (one of "
+                    f"{', '.join(sorted(EFFECT_ARITY))}), got {what}", tok.line, tok.col)
+            self._advance()
+            args = []
+            while not at_end() and not self._at(TokType.COMMA):
+                args.append(self._parse_effect_arg())
+            effects.append(EffectStmt(name=tok.value, args=args, line=tok.line))
+            if not self._at(TokType.COMMA):
+                return effects
+            self._advance()
+
+    def _parse_effect_arg(self):
+        """One effect argument (`effect`, `bus`, `with`). Arguments are
+        separated by spaces, so a bare `+` or `-` between two terms is
+        ambiguous (`reverb 0.5 -0.3` would silently be the one argument
+        0.2) and is an error: a sum or difference must be parenthesized.
+        A leading unary minus (`delay -0.25 0.3`), `*` and `/` are fine."""
+        node = self._parse_term()
+        op = self._cur()
+        if op.type in (TokType.PLUS, TokType.MINUS):
+            left = (repr(node.value) if isinstance(node, Num)
+                    else node.name if isinstance(node, Ident) else "a")
+            nxt = self._peek(1)
+            right = (str(nxt.value) if nxt.type in (TokType.INT, TokType.FLOAT, TokType.IDENT)
+                     else "b")
+            hint = f"parenthesize: ({left} {op.value} {right})"
+            if op.type == TokType.MINUS:
+                hint += f" for one argument, or ({op.value}{right}) for a negative argument"
+            raise ParseError(f"bare '{op.value}' between effect arguments; {hint}",
+                             op.line, op.col)
+        return node
+
+    def _parse_args(self):
+        """`(<arg>, ...)` after a pattern name in `play` / `use`, or None."""
+        if not self._at(TokType.LPAREN):
+            return None
+        self._advance()
+        args = []
+        while not self._at(TokType.RPAREN):
+            if args:
+                self._expect(TokType.COMMA)
+            args.append(self._parse_value())
+        self._advance()
+        return args
+
+    def _parse_value(self):
+        """A pitch, a `[...]` list, or an expression (arguments, list items)."""
+        tok = self._cur()
+        if tok.type == TokType.PITCH:
+            self._advance()
+            return Pitch(tok.value, tok.line, tok.col)
+        if tok.type == TokType.LBRACKET:
+            self._advance()
+            items = [self._parse_value()]
+            while self._at(TokType.COMMA):
+                self._advance()
+                items.append(self._parse_value())
+            self._expect(TokType.RBRACKET)
+            return ListLit(items=items, line=tok.line)
+        return self._parse_expr()
+
+    def _parse_pitch(self):
+        """A pitch literal, or a parameter / loop variable name (bound to a
+        pitch when the pattern is expanded)."""
+        tok = self._cur()
+        if tok.type == TokType.IDENT:
+            self._advance()
+            return Pitch(tok.value, tok.line, tok.col, is_var=True)
+        tok = self._expect(TokType.PITCH)
+        return Pitch(tok.value, tok.line, tok.col)
 
     def _parse_play(self):
         tok = self._expect(TokType.PLAY)
         instrument = self._expect(TokType.IDENT).value
         pattern = self._expect(TokType.IDENT).value
-        opts = {}
+        opts: dict = {"args": self._parse_args()}
         seen = set()
-        while self._cur().type not in _STMT_END and not (
-                self._block == "section" and self._at(TokType.PLAY)):
+
+        def at_end():
+            return self._cur().type in _STMT_END or (
+                self._block == "section" and self._at(TokType.PLAY))
+
+        def at_option():
+            # effect arguments stop at the next play option, so `with` may
+            # come anywhere among them (`at`/`transpose` as a variable in an
+            # effect argument must be parenthesized, as everywhere else)
+            return (at_end() or self._cur().type in (TokType.REPEAT, TokType.AT)
+                    or self._at_word("at") or self._at_word("transpose")
+                    or self._at_word("with"))
+        while not at_end():
             opt = self._cur()
-            if self._at_word("at"):
+            if self._at_word("with"):
+                self._once(seen, "with", opt)
+                opts["effects"] = self._parse_with(at_option)
+            elif self._at_word("at"):
                 self._once(seen, "at", opt)
                 opts["at"] = self._parse_pos()
             elif self._at_word("transpose"):
@@ -460,7 +619,8 @@ class Parser:
             else:
                 raise ParseError(
                     f"unexpected {opt.type.name} ({opt.value!r}) in play options "
-                    f"(expected at, transpose, repeat or @)", opt.line, opt.col,
+                    f"(expected at, transpose, repeat, @ or with)"
+                    f"{_did_you_mean(opt.value, ("at", "transpose", "repeat", "with")) if opt.type == TokType.IDENT else ""}", opt.line, opt.col,
                 )
         self._end_stmt()
         return PlayStmt(instrument=instrument, pattern=pattern, line=tok.line, **opts)
@@ -477,18 +637,24 @@ class Parser:
         plays = []
         self._block = "section"
         while not self._at(TokType.RBRACE):
-            if not self._at(TokType.PLAY):
-                bad = self._cur()
-                raise ParseError(
-                    f"a section may only contain play lines, got {bad.type.name}",
-                    bad.line, bad.col,
-                )
-            plays.append(self._parse_play())
+            plays.append(self._parse_section_item())
             self._skip_newlines()
         self._block = None
         self._expect(TokType.RBRACE)
         self._end_stmt()
         return SectionDecl(name=name, bars=bars, plays=plays, line=tok.line)
+
+    def _parse_section_item(self):
+        if self._at_ctrl():
+            return self._parse_ctrl(self._parse_section_item)
+        if not self._at(TokType.PLAY):
+            self._ctrl_misuse()
+            bad = self._cur()
+            raise ParseError(
+                f"a section may only contain play lines, got {bad.type.name}",
+                bad.line, bad.col,
+            )
+        return self._parse_play()
 
     def _parse_song(self):
         tok = self._advance()  # 'song'
@@ -497,31 +663,42 @@ class Parser:
         items = []
         self._block = "song"
         while not self._at(TokType.RBRACE):
-            if self._at(TokType.TEMPO) or self._at_ramp_word():
-                item = self._parse_tempo()
-                if item.at is not None:
-                    what = "tempo ramp" if isinstance(item, TempoRampStmt) else "`tempo`"
-                    raise ParseError(f"a song {what} applies at the song cursor; "
-                                     "`at` / `from` is not allowed here", item.line, 0)
-            elif self._at_word("time") and self._peek(1).type == TokType.INT:
-                item = self._parse_time()
-                if item.at is not None:
-                    raise ParseError("a song `time` applies at the song cursor; "
-                                     "`at` is not allowed here", item.line, 0)
-            elif self._at(TokType.IDENT):
-                item = self._parse_song_section()
-            else:
-                bad = self._cur()
-                raise ParseError(
-                    f"unexpected {bad.type.name} in song (expected a section name, "
-                    f"tempo or time)", bad.line, bad.col,
-                )
-            items.append(item)
+            items.append(self._parse_song_item())
             self._skip_newlines()
         self._block = None
         self._expect(TokType.RBRACE)
         self._end_stmt()
         return SongDecl(items=items, line=tok.line)
+
+    def _parse_song_item(self):
+        nxt = self._peek(1)
+        if self._at_ctrl() and nxt.type not in _STMT_END + (TokType.REPEAT,) \
+                and not (nxt.type == TokType.IDENT and nxt.value == "transpose"):
+            # `if` / `for` blocks; a section named `if` or `for` still works
+            return self._parse_ctrl(self._parse_song_item)
+        if self._at(TokType.TEMPO) or self._at_ramp_word():
+            item = self._parse_tempo()
+            if item.at is not None:
+                what = "tempo ramp" if isinstance(item, TempoRampStmt) else "`tempo`"
+                raise ParseError(f"a song {what} applies at the song cursor; "
+                                 "`at` / `from` is not allowed here", item.line, 0)
+        elif self._at_word("time") and self._peek(1).type == TokType.INT:
+            item = self._parse_time()
+            if item.at is not None:
+                raise ParseError("a song `time` applies at the song cursor; "
+                                 "`at` is not allowed here", item.line, 0)
+        elif self._at(TokType.IDENT):
+            if self._at_word("else") and (nxt.type == TokType.LBRACE
+                                          or (nxt.type == TokType.IDENT and nxt.value == "if")):
+                self._ctrl_misuse()          # a section named `else` still works
+            item = self._parse_song_section()
+        else:
+            bad = self._cur()
+            raise ParseError(
+                f"unexpected {bad.type.name} in song (expected a section name, "
+                f"tempo or time)", bad.line, bad.col,
+            )
+        return item
 
     def _parse_song_section(self):
         name_tok = self._advance()
@@ -542,7 +719,8 @@ class Parser:
             else:
                 raise ParseError(
                     f"unexpected {opt.type.name} ({opt.value!r}) after song section "
-                    f"(expected transpose or repeat)", opt.line, opt.col,
+                    f"(expected transpose or repeat)"
+                    f"{_did_you_mean(opt.value, ("transpose", "repeat")) if opt.type == TokType.IDENT else ""}", opt.line, opt.col,
                 )
         self._end_stmt()
         return SongSection(name=name_tok.value, line=name_tok.line, **opts)
@@ -560,7 +738,7 @@ class Parser:
                 self._advance()
                 target = self._advance().value
                 break
-            args.append(self._parse_expr())
+            args.append(self._parse_effect_arg())
         self._end_stmt()
         return EffectStmt(name=name, args=args, line=tok.line, target=target)
 
@@ -592,7 +770,8 @@ class Parser:
                 tail = " or on <instrument>" if allow_target else ""
                 raise ParseError(
                     f"unexpected {opt.type.name} ({opt.value!r}) in {stmt} "
-                    f"(expected {', '.join(allowed)}{tail})", opt.line, opt.col,
+                    f"(expected {', '.join(allowed)}{tail})"
+                    f"{_did_you_mean(opt.value, allowed) if opt.type == TokType.IDENT else ""}", opt.line, opt.col,
                 )
         return opts, units_ms, target
 
@@ -744,7 +923,7 @@ class Parser:
         effect = self._expect(TokType.IDENT).value
         args = []
         while self._cur().type not in _STMT_END:
-            args.append(self._parse_expr())
+            args.append(self._parse_effect_arg())
         self._end_stmt()
         return BusStmt(name=name, effect=effect, args=args, line=tok.line)
 
@@ -775,6 +954,108 @@ class Parser:
             return self._parse_expr()
         return None
 
+    # -- compile-time blocks (expanded by expand.py) --
+
+    def _at_ctrl(self) -> bool:
+        if self._at_word("for"):   # `for x in ...`
+            nxt, after = self._peek(1), self._peek(2)
+            return (nxt.type == TokType.IDENT and after.type == TokType.IDENT
+                    and after.value == "in")
+        return self._at_word("if")
+
+    def _ctrl_misuse(self):
+        """Raises a ParseError that names the fix for a stray `else` or a
+        `for` without `in`; returns when the token is neither."""
+        tok = self._cur()
+        if self._at_word("else"):
+            raise ParseError("'else' without a matching 'if': put `else { ... }` right "
+                             "after the '}' of an `if` block", tok.line, tok.col)
+        if self._at_word("for") and self._peek(1).type == TokType.IDENT:
+            var = self._peek(1).value
+            raise ParseError(f"expected 'in' after 'for {var}': write `for {var} in [..] "
+                             f"{{ ... }}` or `for {var} in a..b {{ ... }}`", tok.line, tok.col)
+
+    def _parse_ctrl(self, item_fn):
+        if self._at_word("for"):
+            return self._parse_for(item_fn)
+        return self._parse_if(item_fn)
+
+    def _parse_for(self, item_fn):
+        tok = self._advance()  # 'for'
+        var = self._expect(TokType.IDENT).value
+        self._advance()        # 'in'
+        if self._at(TokType.LBRACKET):
+            iterable = self._parse_value()
+        else:
+            start = self._parse_expr()
+            if self._at(TokType.DOTDOT):
+                self._advance()
+                iterable = RangeLit(start, self._parse_expr(), tok.line)
+            elif isinstance(start, Ident):
+                iterable = start   # a list parameter
+            else:
+                bad = self._cur()
+                raise ParseError("expected [list], a range a..b or a list parameter "
+                                 "after `in`", bad.line, bad.col)
+        body = self._parse_block(item_fn)
+        self._end_stmt()
+        return ForStmt(var, iterable, body, tok.line)
+
+    def _parse_block(self, item_fn):
+        """`{ item* }`, each item parsed by item_fn (the enclosing context's)."""
+        self._expect(TokType.LBRACE)
+        self._skip_newlines()
+        items = []
+        while not self._at(TokType.RBRACE):
+            items.append(item_fn())
+            self._skip_newlines()
+        self._advance()
+        return items
+
+    def _parse_if(self, item_fn):
+        tok = self._advance()  # 'if'
+        cond = self._parse_cond()
+        then_body = self._parse_block(item_fn)
+        else_body = []
+        save = self.pos
+        self._skip_newlines()          # `else` may start the next line
+        if self._at_word("else"):
+            self._advance()
+            if self._at_word("if"):     # `else if`: ends its own statement
+                return IfStmt(cond, then_body, [self._parse_if(item_fn)], tok.line)
+            else_body = self._parse_block(item_fn)
+        else:
+            self.pos = save
+        self._end_stmt()
+        return IfStmt(cond, then_body, else_body, tok.line)
+
+    def _parse_cond(self):
+        node = self._parse_and()
+        while self._at_word("or"):
+            op = self._advance()
+            node = BinOp("or", node, self._parse_and(), op.line, op.col)
+        return node
+
+    def _parse_and(self):
+        node = self._parse_not()
+        while self._at_word("and"):
+            op = self._advance()
+            node = BinOp("and", node, self._parse_not(), op.line, op.col)
+        return node
+
+    def _parse_not(self):
+        if self._at_word("not"):
+            op = self._advance()
+            return UnaryOp("not", self._parse_not(), op.line, op.col)
+        left = self._parse_value()
+        if self._at(TokType.ASSIGN):
+            bad = self._cur()
+            raise ParseError("'=' in a condition: use '==' to compare", bad.line, bad.col)
+        if self._cur().type in _COMPARE:
+            op = self._advance()
+            return BinOp(op.value, left, self._parse_value(), op.line, op.col)
+        return left
+
     # -- pattern-body statements --
 
     def _parse_pattern_body(self):
@@ -790,7 +1071,8 @@ class Parser:
     def _at_pattern_stmt_start(self):
         tok = self._cur()
         return (tok.type in _PATTERN_STMT_TOKENS
-                or any(self._at_word(w) for w in ("hit", "use", "tuplet", "triplet")))
+                or any(self._at_word(w) for w in ("hit", "use", "tuplet", "triplet"))
+                or self._at_ctrl())
 
     def _parse_pattern_stmt(self):
         tok = self._cur()
@@ -812,6 +1094,9 @@ class Parser:
             return self._parse_use()
         if self._at_word("tuplet") or self._at_word("triplet"):
             return self._parse_tuplet()
+        if self._at_ctrl():
+            return self._parse_ctrl(self._parse_pattern_stmt)
+        self._ctrl_misuse()
         raise ParseError(
             f"unexpected token {tok.type.name} inside pattern body",
             tok.line, tok.col,
@@ -825,7 +1110,7 @@ class Parser:
 
     def _parse_note(self):
         tok = self._expect(TokType.NOTE)
-        pitch_tok = self._expect(TokType.PITCH)
+        pitch = self._parse_pitch()
         self._expect(TokType.COLON)
         duration = self._parse_expr()
         velocity = vibrato = bend = None
@@ -846,8 +1131,7 @@ class Parser:
         tie = self._parse_optional_tie()
         self._end_stmt()
         return NoteStmt(
-            pitch=Pitch(pitch_tok.value, pitch_tok.line, pitch_tok.col),
-            duration=duration, velocity=velocity, line=tok.line, tie=tie,
+            pitch=pitch, duration=duration, velocity=velocity, line=tok.line, tie=tie,
             vibrato=vibrato, bend=bend,
         )
 
@@ -872,6 +1156,7 @@ class Parser:
     def _parse_use(self):
         tok = self._advance()  # 'use'
         pattern = self._expect(TokType.IDENT).value
+        args = self._parse_args()
         transpose = None
         velocity = None
         seen = set()
@@ -888,10 +1173,12 @@ class Parser:
             else:
                 raise ParseError(
                     f"unexpected {opt.type.name} ({opt.value!r}) in use options "
-                    f"(expected transpose or @)", opt.line, opt.col,
+                    f"(expected transpose or @)"
+                    f"{_did_you_mean(opt.value, ("transpose",)) if opt.type == TokType.IDENT else ""}", opt.line, opt.col,
                 )
         self._end_stmt()
-        return UseStmt(pattern=pattern, transpose=transpose, velocity=velocity, line=tok.line)
+        return UseStmt(pattern=pattern, transpose=transpose, velocity=velocity, line=tok.line,
+                       args=args)
 
     def _parse_tuplet(self):
         tok = self._advance()  # 'tuplet' | 'triplet'
@@ -911,13 +1198,10 @@ class Parser:
     def _parse_chord(self):
         tok = self._expect(TokType.CHORD)
         self._expect(TokType.LBRACKET)
-        pitches = []
-        p = self._expect(TokType.PITCH)
-        pitches.append(Pitch(p.value, p.line, p.col))
+        pitches = [self._parse_pitch()]
         while self._at(TokType.COMMA):
             self._advance()
-            p = self._expect(TokType.PITCH)
-            pitches.append(Pitch(p.value, p.line, p.col))
+            pitches.append(self._parse_pitch())
         self._expect(TokType.RBRACKET)
         self._expect(TokType.COLON)
         duration = self._parse_expr()
@@ -936,26 +1220,22 @@ class Parser:
 
     def _parse_slide(self):
         tok = self._expect(TokType.SLIDE)
-        pitch_tok = self._expect(TokType.PITCH)
+        pitch = self._parse_pitch()
         self._expect(TokType.COLON)
         duration = self._parse_expr()
         velocity = self._parse_optional_velocity()
         self._end_stmt()
         return SlideStmt(
-            pitch=Pitch(pitch_tok.value, pitch_tok.line, pitch_tok.col),
-            duration=duration, velocity=velocity, line=tok.line,
+            pitch=pitch, duration=duration, velocity=velocity, line=tok.line,
         )
 
     def _parse_strum(self):
         tok = self._expect(TokType.STRUM)
         self._expect(TokType.LBRACKET)
-        pitches = []
-        p = self._expect(TokType.PITCH)
-        pitches.append(Pitch(p.value, p.line, p.col))
+        pitches = [self._parse_pitch()]
         while self._at(TokType.COMMA):
             self._advance()
-            p = self._expect(TokType.PITCH)
-            pitches.append(Pitch(p.value, p.line, p.col))
+            pitches.append(self._parse_pitch())
         self._expect(TokType.RBRACKET)
         self._expect(TokType.COLON)
         duration = self._parse_expr()

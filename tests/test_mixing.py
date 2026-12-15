@@ -65,35 +65,44 @@ def render(src):
 
 def test_mixing_statements_fill_instrument_info():
     res = compile_src(MIXED)
+    assert res.instrument_info is not None
     bass = res.instrument_info["bass"]
     assert [b.kind for b in bass.eq] == ["highpass", "peak"]
     assert bass.eq[1].gain_db == -2 and bass.eq[1].q == 1.2
     c = bass.compressor
+    assert c is not None and bass.duck is not None
     assert (c.threshold_db, c.ratio, c.makeup_db) == (-20, 4, 2)
     assert c.attack_sec == pytest.approx(0.005) and c.release_sec == pytest.approx(0.1)
     assert bass.duck.key == "drums" and bass.duck.key_pieces == ("kick",)
     assert bass.duck.max_reduction_db == 6
-    assert res.instrument_info["keys"].duck.key_pieces is None
+    keys_duck = res.instrument_info["keys"].duck
+    assert keys_duck is not None and keys_duck.key_pieces is None
+    assert res.master is not None
     assert res.master.preset == "pop" and res.master.loudness_lufs == -11
+    assert res.features is not None
     assert {"eq", "compress", "duck", "master"} <= res.features
 
 
 def test_master_options_override_preset():
     res = compile_src(BASE + "master default loudness -12 ceiling -0.5 width 1.3 release 40 ms\n")
     m = res.master
+    assert m is not None
     assert m.preset == "default" and m.loudness_lufs == -12 and m.ceiling_db == -0.5
     assert m.width == 1.3 and m.release_sec == pytest.approx(0.04)
-    assert compile_src(BASE + "master\n").master.preset == "default"
+    m = compile_src(BASE + "master\n").master
+    assert m is not None and m.preset == "default"
 
 
 def test_master_bus_eq_without_master_line_uses_clean():
     m = compile_src(BASE + "eq lowshelf 100 gain 1\n").master
+    assert m is not None
     assert m.preset == "clean" and [b.kind for b in m.eq] == ["lowshelf"]
 
 
 def test_no_mixing_means_no_master():
     res = compile_src(BASE)
     assert res.master is None
+    assert res.instrument_info is not None
     assert not mixing.has_track_mixing(res.instrument_info["bass"])
 
 
@@ -298,6 +307,7 @@ def test_master_true_peak_under_ceiling(name):
     res = compile_src(src)
     out = ref.render_program(res)
     chs = [out[:, c] for c in range(out.shape[1])] if out.ndim == 2 else [out]
+    assert res.master is not None
     ceiling = res.master.ceiling_db
     assert mixing.true_peak_db(chs) <= ceiling
     assert _fft_true_peak_db(chs) <= ceiling
@@ -318,6 +328,7 @@ def test_programs_without_mixing_render_unchanged():
 
 def test_duck_reduces_the_ducked_track_on_the_kick():
     res = compile_src(BASE + "duck from drums kick depth 12 attack 1 ms on bass\n")
+    assert res.instrument_info is not None
     duck = res.instrument_info["bass"].duck
     key = ref.render_key(res, duck, SR)                 # mono key buffer
     stem = np.full(len(key), 0.5)

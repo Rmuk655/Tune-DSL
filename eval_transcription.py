@@ -164,6 +164,7 @@ def evaluate_one(song, src, result, renderer, methods, soundfont, roundtrip, ref
     for method, use_stems in runs:
         t0 = time.time()
         if use_stems:
+            assert stem_paths
             tr = tp.transcribe_stems(stem_paths, method, source_name=song)
         else:
             tr = tp.transcribe_samples(y, EVAL_SR, method, source_name=song)

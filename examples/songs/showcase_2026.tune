@@ -1,0 +1,116 @@
+# Showcase 2026: an original piece in A minor (about 58 s) that brings the
+# newer language features together:
+#   - the timbres supersaw, warmpad, subbass and epiano (manual 3.8.2);
+#   - synth tabla strokes on a tuned `kit`;
+#   - effects scoped to one play or one pattern (`with`, 3.11);
+#   - parameterized patterns, compile-time `if` / `else` and `for` (3.14).
+# Form: intro | verse | chorus | verse | chorus (up a tone) | outro,
+# four bars each over Am - F - C - G.
+tempo 100
+
+let lift = 1        # 1: the last chorus rises a whole tone
+let fills = 1       # 1: the tabla plays a fill in each section's last bar
+
+instrument lead  = supersaw gain 0.3 pan 0.15 program 82
+instrument pad   = warmpad gain 0.35 pan -0.25 program 90
+instrument bass  = subbass gain 0.6 program 39
+instrument keys  = epiano envelope 0.01 0.4 gain 0.45 pan -0.1 program 5
+instrument tabla = kit tune D4 program 1
+
+effect reverb 1.4 0.2 on pad
+
+# -- harmony --
+pattern hold(a, b, c) { chord [a, b, c] : 4 @ 0.55 }
+pattern changes {
+  use hold(A3, C4, E4)  use hold(F3, A3, C4)
+  use hold(C4, E4, G4)  use hold(G3, B3, D4)
+}
+
+pattern walk(root, fifth) {
+  note root : 1 @ 0.9  rest : 1/2  note root : 1/2 @ 0.6
+  note fifth : 1 @ 0.7  note root : 1 @ 0.8
+}
+pattern bassline { use walk(A1, E2)  use walk(F1, C2)  use walk(C2, G2)  use walk(G1, D2) }
+
+# Off-beat electric-piano stabs: two half-bar cells per chord.
+pattern stab(a, b, c, v) {
+  for k in 0..2 {
+    rest : 1/2  chord [a, b, c] : 1/2 @ v
+    rest : 1/2  chord [b, c] : 1/2 @ v * 0.7
+  }
+}
+pattern comp {
+  use stab(A4, C5, E5, 0.6)  use stab(A4, C5, F5, 0.55)
+  use stab(G4, C5, E5, 0.6)  use stab(G4, B4, D5, 0.55)
+}
+
+# -- tabla: one bar is 8 matras of half a beat --
+pattern tabla_bar(open) {
+  hit dha : 1/2 @ 1.0
+  for v in [0.75, 0.7] { hit dhin : 1/2 @ v }
+  hit dha : 1/2 @ 0.85
+  if open { hit dha : 1/2 @ 0.9  hit dhin : 1/2 @ 0.8 }
+  else { hit tin : 1/2 @ 0.75  hit na : 1/2 @ 0.75 }
+  hit na : 1/2 @ 0.8
+  hit dha : 1/2 @ 0.85
+}
+pattern tabla_fill {
+  for r in 0..3 { triplet { hit dha : 1/2 @ 0.95  hit ge : 1/2 @ 0.7  hit na : 1/2 @ 0.75 } }
+  hit [dha, ge] : 1 @ 1.0
+}
+pattern groove(bars, fill) {
+  for b in 0..bars {
+    if fill and b == bars - 1 { use tabla_fill }
+    else if b == 1 or b == 3 { use tabla_bar(1) }
+    else { use tabla_bar(0) }
+  }
+}
+
+# -- melody --
+pattern hook(peak) {
+  note E5 : 1  note C5 : 1/2  note D5 : 1/2  note E5 : 1  note A4 : 1
+  note F5 : 3/2  note E5 : 1/2  note C5 : 1  note A4 : 1
+  note G5 : 1  note E5 : 1/2  note D5 : 1/2  note C5 : 1  note E5 : 1
+  if peak { slide A5 : 1  note G5 : 1 vib 5.5 0.2  note D5 : 2 bend -2 }
+  else { note D5 : 2 vib 5 0.15  note B4 : 2 }
+}
+# A short answer phrase with its own echo.
+pattern answer(n1, n2, n3) with delay 0.3 0.35 {
+  rest : 2  note n1 : 1/2 @ 0.7  note n2 : 1/2 @ 0.6  note n3 : 1 @ 0.65
+}
+
+# -- form --
+section intro bars 4 {
+  play pad changes with lowpass 900
+  play tabla groove(4, 0) @ 0.6
+}
+section verse bars 4 {
+  play pad changes
+  play bass bassline
+  play keys comp
+  play tabla groove(4, fills)
+  for b in [2, 4] { play lead answer(E5, D5, C5) at bar b @ 0.5 }
+}
+section chorus bars 4 {
+  play pad changes
+  play bass bassline
+  play keys comp with lowpass 1800
+  play lead hook(lift)
+  play tabla groove(4, fills)
+}
+section outro bars 4 {
+  play pad hold(A3, C4, E4) repeat 2 with reverb 2.0 0.4
+  play keys stab(A4, C5, E5, 0.4)
+  play bass walk(A1, E2)
+  play tabla tabla_bar(0) @ 0.7
+  play tabla tabla_fill at bar 2 @ 0.5
+}
+
+song {
+  intro
+  for v in [0, 1] {
+    verse
+    if v == 1 and lift { chorus transpose 2 } else { chorus }
+  }
+  outro
+}

@@ -245,14 +245,46 @@ def test_dayan_ring_lands_on_the_tune(stroke, tune_hz):
 
 @needs_samples
 def test_na_rim_mode_follows_the_tune():
-    # na is pitched by its rim mode (RIM_RATIO times the ring): before, its
-    # takes sat 21-23 cents sharp of tune * RIM_RATIO
+    # na is pitched by its rim mode, placed on the octave of the tune
+    # nearest the recorded mode (2 x C#4 here): before the correction its
+    # takes sat 21-23 cents off
     for velocity in (0.2, 1.0):
         for k in range(ts.ROUND_ROBIN):
+            take = ts.band_takes(ts.take_pool("Na"), velocity)[k]
+            mode_hz = ts.take_info("Na", take)["ring"] * ts.RIM_RATIO
+            target = ts.mode_target("Na", KIT_DEFAULT_TUNE_HZ, mode_hz)
+            assert target == pytest.approx(2 * KIT_DEFAULT_TUNE_HZ)
             v = ts.stroke_voice("na", 44100, None, k, velocity=velocity)
             seg = v[int(0.05 * 44100):int(0.35 * 44100)]
-            rim = _peak_hz(seg, 44100, 600.0, 900.0)
-            assert abs(_cents(rim, KIT_DEFAULT_TUNE_HZ * ts.RIM_RATIO)) < 2.0
+            rim = _peak_hz(seg, 44100, target / ts.RING_SEARCH, target * ts.RING_SEARCH)
+            assert abs(_cents(rim, target)) < 2.0
+
+
+@needs_samples
+@pytest.mark.parametrize("stroke", ["na", "tin", "tun", "dha", "dhin"])
+@pytest.mark.parametrize("tune_hz", [196.0, 261.63, KIT_DEFAULT_TUNE_HZ, 349.23, 440.0])
+def test_dominant_partial_is_the_written_pitch(stroke, tune_hz):
+    # the strongest dayan partial (whole voice, above the bayan) of every
+    # take is within 1 semitone of the written pitch class. Before: a C4 na
+    # peaked at 688 Hz (F5: tune * RIM_RATIO), some tin takes at 449 Hz
+    # (A4, the Tin class's 1.73x mode) or 673 Hz, with C4 itself 5-11 dB lower
+    n = 1 << 18
+    freqs = np.fft.rfftfreq(n, 1.0 / 44100)
+    band = (freqs > 0.75 * tune_hz) & (freqs < 2000.0)
+    for velocity in (0.1, 0.5, 0.9):
+        for k in range(ts.ROUND_ROBIN):
+            v = ts.stroke_voice(stroke, 44100, tune_hz, k, velocity=velocity)
+            f = freqs[np.argmax(np.where(band, np.abs(np.fft.rfft(v, n)), 0.0))]
+            st = 12 * np.log2(f / tune_hz)
+            assert abs(st - 12 * round(st / 12)) < 1.0, (velocity, k, f)
+
+
+@needs_samples
+@pytest.mark.parametrize("tune_hz", [196.0, 261.63, 440.0])
+def test_rim_shift_stays_within_half_an_octave(tune_hz):
+    for cls in ("Na", "Da"):
+        for t in ts.take_pool(cls):
+            assert abs(12 * np.log2(ts.shift_ratio(cls, t, tune_hz))) <= 6.0
 
 
 @needs_samples
@@ -270,7 +302,7 @@ def test_pools_skip_clipped_and_mode_swapped_takes():
 def test_velocity_bands_go_soft_to_hard():
     # the recorded loudness and strike transient of the bands rise with
     # velocity (before: na's bands measured -24.1, -22.1, -22.2 dB)
-    for cls in ("Na", "Tin", "Di", "Ge", "Ka", "Da", "Dh"):
+    for cls in ("Na", "N", "Di", "Ge", "Ka", "Da", "Dh"):
         pool = ts.take_pool(cls)
         bands = [ts.band_takes(pool, v) for v in (0.1, 0.5, 0.95)]
         for key in ("loud_db", "attack_db"):
@@ -295,7 +327,9 @@ def test_hit_loudness_rises_with_velocity(stroke):
 @pytest.mark.parametrize("stroke", ["dha", "dhin"])
 def test_timbre_does_not_jump_between_tunes(stroke):
     # one session at every tune: before, the pool switched sessions at
-    # 291-292 Hz and dhin's spectral centroid (first 100 ms) jumped 59 %
+    # 291-292 Hz and dhin's spectral centroid (first 100 ms) jumped 59 %.
+    # Now it moves smoothly, at most 0.9 % per Hz over 284-299 Hz (dhin
+    # plays Dh takes 01-05, ringing at 287 Hz)
     def centroid(hz):
         c = []
         for v in (0.1, 0.5, 0.95):
@@ -304,7 +338,7 @@ def test_timbre_does_not_jump_between_tunes(stroke):
                 p = np.abs(np.fft.rfft(x, 1 << 14)) ** 2
                 c.append((p * np.fft.rfftfreq(1 << 14, 1 / 44100)).sum() / p.sum())
         return np.mean(c)
-    assert centroid(293.0) / centroid(290.0) == pytest.approx(1.0, abs=0.02)
+    assert centroid(292.0) / centroid(291.0) == pytest.approx(1.0, abs=0.015)
 
 
 @needs_samples
@@ -324,8 +358,8 @@ def test_decay_stays_near_the_recording(stroke, tune_hz):
     def expected(t):
         y = ts.trim(*ts.read_take(ts.take_path(cls, t)), fade=False)
         rec = ts.decay_time(ts.extend_tail(y / np.max(np.abs(y)), 44100), 44100)
-        ring = ts.take_info(cls, t)["ring"] or ts.DATASET_TUNE_HZ
-        st = np.clip(12 * np.log2(tune_hz / ring), -ts.DECAY_SHIFT_ST, ts.DECAY_SHIFT_ST)
+        st = np.clip(12 * np.log2(ts.shift_ratio(cls, t, tune_hz)),
+                     -ts.DECAY_SHIFT_ST, ts.DECAY_SHIFT_ST)
         return rec / 2 ** (st / 12)
     ratio = np.mean([ts.decay_time(ts.stroke_voice(stroke, 44100, tune_hz, k), 44100)
                      / expected(t) for k, t in enumerate(takes)])
@@ -492,6 +526,7 @@ def test_sf2_mridangam_voice_is_the_synth_voice():
     result = _compile("tempo 120\ninstrument m = kit tune D4\n"
                       "pattern p {\n  hit nam : 1 @ 1.0\n}\nplay m p\n")
     out = sf2.render_sf2(result)
+    assert result.instrument_info is not None   # SemanticResult.__post_init__ fills it
     v = reference.kit_voice("nam", reference.SAMPLE_RATE, result.instrument_info["m"].tune_hz)
     left = out[:len(v), 0].astype(np.float64)
     assert np.corrcoef(left, v)[0, 1] > 0.9999

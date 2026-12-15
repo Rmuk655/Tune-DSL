@@ -73,11 +73,12 @@ see
 [03_LANGUAGE_REFERENCE_MANUAL.md §3.3](../language/03_LANGUAGE_REFERENCE_MANUAL.md#33-top-level-statements)).
 `effects` is applied once, to the whole finished mix, in list order.
 
-**Caveat carried over from [DECISIONS.md, ARCH-005](DECISIONS.md#arch-005-one-flattened-event-list-per-pattern-name-not-per-instrumentpattern-pair):**
-`note_events` is keyed by pattern name alone, not by `(instrument,
-pattern)` — if the same pattern name is `play`ed by two different
-instruments, both reuse whichever instrument's waveform/envelope was
-resolved first.
+**Per-player view ([DECISIONS.md, ARCH-005](DECISIONS.md#arch-005-one-flattened-event-list-per-pattern-name-not-per-instrumentpattern-pair), resolved 2026-12-14):**
+`note_events[(instrument, pattern)]` returns the pattern as that
+instrument plays it (its own waveform and envelope), so a backend
+walking `plays` should look up `note_events[(instrument, pattern)]`.
+The bare key `note_events[pattern]` still works and returns the first
+player's view; iterating `note_events` still yields pattern names only.
 
 ## NoteEvent v2 (contract for arrangement, MIDI/SoundFont and transcription work)
 
@@ -162,7 +163,7 @@ Units: 1 beat = 1 quarter note; seconds come from the tempo map as
 point is bit-identical to the backends' `beats * (60.0 / tempo_bpm)`.
 
 Each track's events use that track's **own** instrument waveform and
-envelope (unlike `note_events`, see the ARCH-005 caveat above). The
+envelope (as does `note_events[(instrument, pattern)]`, ARCH-005). The
 analyzer fills `midi_note` from the pitch name exactly; a hand-built
 `SemanticResult` that passes only the legacy fields gets `tracks`
 derived from `plays`/`note_events` (`midi_note` = nearest key of
@@ -206,8 +207,8 @@ exactly).
   [DECISIONS.md, ARCH-001](DECISIONS.md#arch-001-round-durations-in-python-not-c)),
   a waveform-id integer, and an effect-id integer, then bake those into
   generated source.
-- **`midi_export.py`** needs `tempo_bpm`, `plays`, and `note_events`
-  only — `effects` is read by nothing downstream of it, since MIDI has
+- **`midi_export.py`** needs `tracks`, `instrument_info`, `tempo_map`
+  (every tempo point, ramps as a staircase) and `time_sigs` — `effects` is read by nothing downstream of it, since MIDI has
   no representation for audio effects. The mixing fields (`eq`,
   `compressor`, `duck`, `master`) are ignored for the same reason.
 - **`mixing.py`** (ARCH-014) is shared by `reference.py` and `sf2_render.py`

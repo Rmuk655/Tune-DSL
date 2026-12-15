@@ -38,6 +38,9 @@
 | [`master` (3.13)](#313-mixing-and-mastering) | top level | mastering chain: EQ, multiband, glue, saturation, width, loudness target, limiter |
 | [`automate` / `fade` (3.13)](#313-mixing-and-mastering) | top level | volume automation of an instrument or the master |
 | [`bus` / `send` (3.13)](#313-mixing-and-mastering) | top level | send/return bus with its own effects, fed by track sends |
+| [`pattern p(a, b)` (3.14)](#314-compile-time-patterns-conditionals-and-loops) | top level | pattern with parameters, copied per call `play i p(C4, 0.8)` / `use p(...)` |
+| [`if` / `else` (3.14)](#314-compile-time-patterns-conditionals-and-loops) | anywhere a statement goes | keep one branch, chosen at compile time |
+| [`for` (3.14)](#314-compile-time-patterns-conditionals-and-loops) | anywhere a statement goes | copy a block once per list item or integer in `a..b` |
 
 ## 3.1 Lexical Structure
 
@@ -69,13 +72,16 @@ tempo  instrument  pattern  note  chord  rest  repeat
 play   let          effect   slide  strum  envelope
 ```
 
-**Symbols:** `{ } [ ] ( ) : , / + - * = @ ~` (`~` is the v2 tie mark).
+**Symbols:** `{ } [ ] ( ) : , / + - * = @ ~` (`~` is the v2 tie mark),
+and for §3.14 `..` (range) and the comparisons `== != < <= > >=`.
 
 **Contextual words** (v2). `at`, `bar`, `time`, `on`, `gain`, `pan`,
 `program`, `transpose`, `use`, `hit`, `tuplet`, `triplet`, `section`,
-`bars` and `song` are plain identifiers that the parser recognises only
+`bars`, `song` and `with` are plain identifiers that the parser recognises only
 in the positions shown in §3.11, so older programs that use these names
-for instruments, patterns or `let` constants still compile.
+for instruments, patterns or `let` constants still compile. The §3.14
+words `if`, `else`, `for`, `in`, `and`, `or` and `not` are contextual in
+the same way.
 
 ## 3.2 Grammar
 
@@ -98,10 +104,14 @@ vib_args       := expr expr ["delay" expr]
 humanize_stmt  := "humanize" hum_opt+ ["on" IDENT] NEWLINE
 hum_opt        := "timing" expr ["ms" | "s"] | "velocity" expr | "seed" expr
 let_stmt       := "let" IDENT "=" expr NEWLINE
-pattern_decl   := "pattern" IDENT "{" NEWLINE* pattern_body "}" NEWLINE
-play_stmt      := "play" IDENT IDENT play_opt* NEWLINE
-play_opt       := pos | "transpose" expr | "repeat" expr | "@" expr
-effect_stmt    := "effect" IDENT expr* ["on" IDENT] NEWLINE
+pattern_decl   := "pattern" IDENT ["(" [IDENT ("," IDENT)*] ")"] [with_fx] "{" NEWLINE* pattern_body "}" NEWLINE
+play_stmt      := "play" IDENT IDENT [args] play_opt* NEWLINE
+play_opt       := pos | "transpose" expr | "repeat" expr | "@" expr | with_fx
+with_fx        := "with" IDENT fx_arg* ("," IDENT fx_arg*)*     # scoped effects (§3.11)
+                  # on a play, effect args stop at the next play_opt word
+effect_stmt    := "effect" IDENT fx_arg* ["on" IDENT] NEWLINE
+fx_arg         := term     # `*`, `/` and a leading `-` allowed; a bare `+`/`-`
+                           # between two args is an error: write (500 + 100) or (-0.3)
 section_decl   := "section" IDENT ["bars" expr] "{" play_stmt* "}"
 song_decl      := "song" "{" song_item* "}"
 song_item      := IDENT ("transpose" expr | "repeat" expr)* | tempo_stmt | time_stmt
@@ -121,12 +131,26 @@ strum_stmt     := "strum" "[" PITCH ("," PITCH)* "]" ":" expr
                     [IDENT("delay") expr] ["@" expr] NEWLINE
 repeat_stmt    := "repeat" expr "{" NEWLINE* pattern_body "}" NEWLINE
 hit_stmt       := "hit" (IDENT | "[" IDENT ("," IDENT)* "]") ":" expr ["@" expr] NEWLINE
-use_stmt       := "use" IDENT ("transpose" expr | "@" expr)* NEWLINE
+use_stmt       := "use" IDENT [args] ("transpose" expr | "@" expr)* NEWLINE
 tuplet_stmt    := ("tuplet" expr ":" expr | "triplet") "{" pattern_body "}"
 
 expr           := term (("+"|"-") term)*
 term           := factor (("*"|"/") factor)*
 factor         := "-" factor | INT | FLOAT | IDENT | "(" expr ")"
+
+# §3.14 compile-time constructs; each may stand wherever a statement of the
+# enclosing block may (top level, pattern body, section body, song body),
+# and its body holds statements of that same block
+if_stmt        := "if" cond "{" item* "}" ["else" ("{" item* "}" | if_stmt)]
+for_stmt       := "for" IDENT "in" ("[" value ("," value)* "]" | expr ".." expr | IDENT)
+                  "{" item* "}"
+cond           := and_cond ("or" and_cond)*
+and_cond       := not_cond ("and" not_cond)*
+not_cond       := "not" not_cond | value [("==" | "!=" | "<" | "<=" | ">" | ">=") value]
+args           := "(" [value ("," value)*] ")"
+value          := PITCH | "[" value ("," value)* "]" | expr
+# in note, chord, slide and strum an IDENT may stand for PITCH (a parameter
+# or loop variable bound to a pitch)
 ```
 
 Notes:
@@ -159,7 +183,8 @@ last one wins. `tempo <bpm> at ...` (v2, §3.11) adds a tempo change
 instead.
 
 ### `instrument <name> = <waveform> [envelope <attack> <release>]`
-`<waveform>` is one of `sine, square, saw, triangle, pulse, noise`.
+`<waveform>` is one of `sine, square, saw, triangle, pulse, noise`, or
+one of the timbres `supersaw, warmpad, subbass, epiano` (§3.8.2).
 `attack`/`release` (seconds, each `>= 0`) override the default 5ms
 linear fade-in/out for notes played by this instrument. **Only the
 Python backend renders a custom envelope** — see §5. Instrument names
@@ -198,6 +223,8 @@ in declaration order, before final peak normalization:
 
 `effect <name> <args...> on <instrument>` (v2) applies the effect to
 that instrument's part only, before panning and mixing (§3.11).
+`play ... with <effect> <args...>` and `pattern <name> with ...` scope
+an effect to one play or to the plays of one pattern (§3.11).
 
 ## 3.4 Expressions
 
@@ -278,7 +305,9 @@ at `C` (`B3` is just below `C4`).
   0..127, option ranges (`gain >= 0`, `pan` in -1..1, `program` 1..128),
   `tune` on a non-`kit` instrument,
   `reverb` decay `> 0` and mix in 0..1, `effect ... on` an undeclared
-  instrument, time signatures off a bar boundary or with a
+  instrument, the same effect checks on `play ... with` and
+  `pattern ... with`, a tie into or out of a `use` of a pattern that
+  has `with` effects, time signatures off a bar boundary or with a
   non-power-of-two denominator, and unknown section names in `song`.
 - Tempo ramp checks (§3.11): positive tempos and length, the end after
   the start, `accel` raising and `rit` lowering the tempo in force, no
@@ -303,6 +332,7 @@ front end is entirely backend-agnostic. Select with
 |---|:---:|:---:|:---:|
 | All 6 waveforms, velocity, all 5 effects, `strum` | ✅ | ✅ | ✅ |
 | `slide` | ✅ | ✅ | ✅ |
+| Timbres `supersaw`, `warmpad`, `subbass`, `epiano` (§3.8.2) | ✅ | ✅ | ✅ |
 | Per-instrument `envelope` | ✅ | ✅ | ✅ |
 | v2 timing: tempo map, `time`, ties, tuplets, `use`, `transpose`, `play ... at/repeat/@`, `section`/`song` | ✅ | ✅ | ✅ |
 | v2 instrument `gain` | ✅ | ✅ | ✅ |
@@ -310,6 +340,7 @@ front end is entirely backend-agnostic. Select with
 | v2 `pan` / stereo output (`--stereo`) | ✅ | ✅ | ✅ |
 | v2 `kit` / `hit` (all 27 pieces, `tune`) | ✅ | ✅ | ✅ |
 | v2 `effect ... on <instrument>` | ✅ | ✅ | ✅ |
+| `play ... with` / `pattern ... with` scoped effects | ✅ | ✅ (0 LSB) | ✅ (0 LSB) |
 | v2 `reverb` | ✅ | ✅ | ✅ |
 | `vib` / `vibrato`, `bend` curves | ✅ | ✅ | ✅ |
 | `humanize` (resolved in semantic analysis) | ✅ | ✅ | ✅ |
@@ -416,6 +447,41 @@ python tune.py song.tune -o song.wav --stereo --polish --loudness -16 --reverb 0
 ```
 
 prints `polished song.wav (12.40s, -16.0 LUFS, -1.4 dBTP, 16-bit)`.
+
+### 3.8.2 Timbres
+
+Four extra waveform names give richer tones. They are opt-in: a program
+that does not name them renders bit-identical to before. They work with
+every note form (`note`, `chord`, `slide`, `vib`, `bend`), `gain`,
+`pan` and `envelope`, and all three backends render them identically
+(C++ and MLIR 0 LSB vs Python). Nothing is random: detuned voices get
+fixed start phases.
+
+```
+instrument lead = supersaw gain 0.6
+instrument pad  = warmpad
+instrument bass = subbass gain 0.8
+instrument keys = epiano envelope 0.002 0.3
+```
+
+| Timbre | Sound | Recipe (phase p in cycles) |
+|---|---|---|
+| `supersaw` | wide trance/EDM lead | 3 saws at ratios 1, 1.007, 0.993 (+-12 cents), levels 1, 0.7, 0.7, times 0.42 |
+| `warmpad` | soft pad | 3 soft voices (sine + 0.25 2nd + 0.08 3rd harmonic) at ratios 1, 1.004, 0.996, levels 1, 0.4, 0.4, times 0.5; default envelope 0.3 s attack, 0.5 s release |
+| `subbass` | round bass | sine + 0.5 sine an octave below + 0.3 2nd + 0.15 3rd harmonic, times 0.7 |
+| `epiano` | electric piano | FM, ratio 1: sin(2πp + I sin 2πp), index I from 1.9 falling to 0.3 (-60 dB in 0.8 s), level -60 dB in 3 s |
+
+A detuned voice's phase is frac(cycles x ratio + offset), where cycles
+is the note's unwrapped phase, so detune follows `slide`, `vib` and
+`bend`. The `epiano` decay starts at each note's onset. `warmpad`
+takes its slow envelope only when the instrument gives no `envelope`;
+an explicit `envelope` wins. With `--bandlimit`, `supersaw` gets a
+polyBLEP correction on each of its saws; the other three are smooth
+(no steps), so they need none. A misspelt name gets a hint:
+`unknown waveform 'supersaws' ...; did you mean 'supersaw'?`. Like the
+other waveforms, a timbre cannot take `tune`. The MIDI export and
+`--renderer sf2` play timbres through the instrument's `program` (as
+for any waveform). Tests: `tests/test_timbres.py`.
 
 ## 3.9 MIDI Export
 
@@ -678,6 +744,11 @@ cannot take an `envelope`. `tune` on a tonal instrument is a
 `SemanticError` (`tune applies only to a kit instrument`); `tune`
 followed by a number or given twice is a `ParseError`.
 
+The highest tabla partial sits at 12.6x `tune`, so a high `tune` (from
+A6 and up) would put partials above the 22050 Hz Nyquist limit, where
+they fold back as inharmonic tones. Every backend drops such partials
+from the recipe. At the usual tunes (C4 to D5) nothing is dropped.
+
 ### Drum hits: `hit <piece> | hit [<piece>, ...]`
 
 ```
@@ -712,13 +783,13 @@ noise for the finger slap (recipes in `src/indian_kit.py`). `T` is the
 
 | Piece | Drum | Sound | Length | Synthesis | GM note |
 |---|---|---|---|---|---|
-| `na` | tabla dayan | sharp rim stroke | 0.6 s | partials 1, 2.01, 3.02, 4.05 x T + slap noise | 65 Low Timbale |
-| `tin` | tabla dayan | open ringing stroke | 0.9 s | partials on T, long decay | 63 Open Hi Conga |
-| `tun` | tabla dayan | open centre stroke | 1.1 s | strong fundamental T, longest ring | 60 Hi Bongo |
-| `ge` | tabla bayan | open bass, pitch rises | 0.8 s | glide 0.85 to 1.2 x bass over 0.09 s + soft noise | 64 Low Conga |
-| `ka` | tabla bayan | closed bass slap | 0.08 s | short bass partial + noise | 62 Mute Hi Conga |
-| `dha` | both | `na` + `ge` | 0.8 s | `na` partials + `ge` glide | 66 High Timbale |
-| `dhin` | both | `tin` + `ge` | 0.9 s | `tin` partials + `ge` glide | 61 Low Bongo |
+| `na` | tabla dayan | sharp rim stroke | 1.0 s | rim mode 2 x T + attack partials 4.75-9.22 x T + low thump | 65 Low Timbale |
+| `tin` | tabla dayan | open ringing stroke | 1.8 s | modes 1, 1.783, 2.643 x T + attack partials 8.9-12.6 x T | 63 Open Hi Conga |
+| `tun` | tabla dayan | open centre stroke | 3.0 s | fundamental T (T60 3 s) + attack partials + low thump | 60 Hi Bongo |
+| `ge` | tabla bayan | open bass, pitch bends down | 3.0 s | glide 0.877 to 0.81 x bass over 0.12 s + attack partials | 64 Low Conga |
+| `ka` | tabla bayan | closed bass slap | 0.6 s | bass modes 0.4-0.7 x T + attack partials + thump + noise | 62 Mute Hi Conga |
+| `dha` | both | `na` + `ge` | 3.0 s | `na` rim modes + bayan glide 0.667 to 0.622 x bass + attack partials | 66 High Timbale |
+| `dhin` | both | `tin` + `ge` | 2.5 s | dayan T + bayan glide 0.956 to 0.893 x bass + attack partials | 61 Low Bongo |
 | `tha` | mridangam left | short bass slap | 0.2 s | bass partials 1, 1.6 | 41 Low Floor Tom |
 | `thom` | mridangam left | open bass, pitch falls | 0.7 s | glide 1.1 to 1.0 x bass over 0.05 s | 43 High Floor Tom |
 | `nam` | mridangam right | rim stroke | 0.7 s | partials 1, 2, 3.01, 4.02 x T + slap noise | 65 Low Timbale |
@@ -762,6 +833,73 @@ before panning. The master chain then runs on the mix (per channel in
 stereo). `reverb <decay_sec> <mix>` convolves with a fixed, seeded
 exponentially decaying noise impulse response, so it is deterministic;
 it lengthens the buffer by `decay_sec`.
+
+### Effects scoped to one play or one pattern (`with`)
+
+```
+pattern fill with delay 0.15 0.4 { note G4 : 1/2  note A4 : 1/2 }
+play lead verse
+play lead verse at bar 3 with reverb 1.2 0.35, lowpass 1800
+play lead fill at bar 4                      # the pattern's delay applies
+section s { play lead verse with distortion 3  play pad chords }
+```
+
+`with <effect> <args...> ("," <effect> <args...>)*` lists effects for
+one `play` (top level or in a `section`), or for every play of a
+`pattern`. The effect names, argument counts and value ranges are those
+of `effect` (§3.3), with the same errors. On a `play`, `with` may stand
+anywhere among the options, at most once: its arguments run to the next
+option word (`at`, `transpose`, `repeat`, `@`), the end of the line, or
+the next `play` in a one-line section, so `play lead a with lowpass 900
+at 2` and `play lead a at 2 with lowpass 900` are the same. A variable
+named `at` or `transpose` in an effect argument must be parenthesized.
+The first word after `with` (and after each comma) must be an effect
+name: `with at 2` is a parse error that lists the effect names.
+Effect arguments are separated by spaces, so a bare `+` or `-` between
+two arguments is a parse error, here and in `effect` and `bus`:
+`with reverb 0.5 -0.3` would otherwise read as the one argument 0.2.
+Write `(0.5 - 0.3)` for one argument or `(-0.3)` for a negative one. A
+minus leading the first argument, `*` and `/` need no parentheses.
+Effect arguments may use parameters and loop variables
+(`pattern riff(root, cut) with lowpass cut { ... }`,
+`for c in [600, 1200] { play lead a with lowpass c }`); they are
+replaced at compile time and range-checked like literals.
+
+The scoped effects run on that play's own stem only: first the
+instrument's `effect ... on` chain, then the pattern's `with` effects,
+then the play's, all before the studio chain (`eq`, `compress`, `duck`),
+volume automation, sends, panning and the master effects. Other plays of
+the same instrument are not touched. A delay or reverb tail of a scoped
+play rings past the end of that play, as it would on an instrument.
+
+A pattern with `with` effects may be inlined by `use`. Its notes keep
+their place in time, but they sound on a track of their own, so its
+effects touch only those notes:
+
+```
+pattern fill with delay 0.12 0.4 { note G4 : 1/2  note A4 : 1/2 }
+pattern verse { note C4 : 1  use fill  note E4 : 1 }
+play lead verse with reverb 0.6 0.3
+```
+
+Here C4 and E4 run through the reverb; G4 and A4 run through the
+delay, then the reverb. The chain of such a track is the used pattern's
+`with` effects, then those of every enclosing used pattern (innermost
+first), then the played pattern's and the play's, all after the
+instrument's own chain. Every `use` of the same pattern with the same
+chain inside one play shares one track. These tracks come after all
+the play tracks, one play after another, so adding a scoped `use`
+never changes how other plays are humanized; a scoped `use` is
+humanized as its own track. Because the enclosing effects run once per
+track, a nonlinear one (`distortion`) acts on each track alone rather
+than on their sum. A tie cannot run into or out of such a `use` (a
+semantic error), since its two notes would sound on different tracks.
+`note_events[<pattern>]` still lists every note of the pattern,
+inlined ones included. MIDI export ignores scoped effects, as it ignores
+`effect`: a scoped play exports exactly as the same play without
+`with` (a controller such as CC74 would act on the whole channel, that
+is on every play of the instrument). The `--renderer
+sf2` path gives such a play a stem of its own as well.
 
 ## 3.12 Expressive Pitch and Timing
 
@@ -1104,3 +1242,117 @@ sounds squashed, lower `loudness` (for example `master pop loudness
 arrangement, plus a shared reverb bus, an intro swell, a fade-out and
 `master loud` (see `examples/features/automation.tune` for a short
 example of automation and buses).
+
+## 3.14 Compile-Time Patterns, Conditionals and Loops
+
+Parameterized patterns, `if` / `else` and `for` are expanded by the
+front end (`src/expand.py`) before semantic analysis: the analyzer and
+all three backends see only the plain statements of §3.3-§3.13, so a
+program using them renders exactly like the same program written out by
+hand. A program that uses none of them is not touched.
+
+### Parameterized patterns: `pattern p(a, b) { ... }`, `play i p(x, y)`, `use p(x, y)`
+
+```
+pattern riff(root, vel) {
+  note root : 1/4 @ vel
+  chord [root, G4] : 1/4
+  rest : 1/2
+}
+pattern pulse(root, n) { repeat n { note root : 1/4 } }
+pattern verse { use riff(C4, 0.9)  use riff(E4, 0.6) transpose 5 }
+play lead verse
+play bass pulse(C2, 8) at bar 2
+```
+
+- A parameter can stand for a number expression (durations, velocities,
+  `repeat` counts, `transpose`, positions inside the pattern), for a
+  pitch (in `note`, `chord`, `slide` and `strum`, where a name takes the
+  place of a pitch literal), for a kit piece name in `hit`
+  (`for s in [dha, tin, na] { hit s : 1/4 }`), or for a list
+  (`[C4, E4, G4]`, used by `for`).
+- An argument is a pitch, a `[...]` list or an expression; a bare name
+  passes on an enclosing parameter or loop variable as it is.
+- Each distinct argument list makes one ordinary pattern named after the
+  call, e.g. `riff(C4, 0.9)`; calls with the same arguments share it.
+  Arguments are substituted as written, so `riff(C4, 1/3)` keeps the exact
+  value `1/3`. `play` options (`at`, `transpose`, `repeat`, `@`) follow
+  the arguments.
+- Parameters are visible only inside their pattern and hide a `let` of
+  the same name there. A pattern with parameters must be declared at top
+  level (not inside `if` or `for`) and cannot be played or used without
+  arguments.
+
+Errors: wrong argument count (`pattern 'riff' takes 2 parameters (root,
+vel), got 1`), arguments to a pattern without parameters, a number where
+a pitch is needed or the other way round, an unknown pitch name, a
+parameter given twice. A pattern that calls itself with the same
+arguments is the usual `pattern cycle` error; one that calls itself with
+growing arguments stops after 32 nested instances.
+
+### Conditionals: `if <cond> { ... } else { ... }`
+
+```
+let with_fill = 1
+pattern bar_of(root, bar) {
+  note root : 1/2
+  if bar == 4 { note G4 : 1/4  note A4 : 1/4 }
+  else if root == C3 { note G3 : 1/2 }
+  else { note root : 1/2 @ 0.6 }
+}
+section verse {
+  play lead bar_of(E4, 1)
+  if with_fill { play bass bar_of(C3, 4) }
+}
+song { verse  if with_fill > 0 { verse transpose 2 } else { verse } }
+```
+
+- The condition is evaluated at compile time from numbers, pitches,
+  top-level `let` constants, pattern parameters and loop variables (so a
+  loop over bar or section numbers can choose per bar). It is a
+  comparison (`== != < <= > >=`), `and` / `or` / `not` of conditions
+  (`and` binds tighter than `or`; `not a == b` means `not (a == b)`), or
+  a number (non-zero is true). Pitches compare by MIDI note, so `C4 < E4` and `Cs4 == Db4`.
+  Parentheses group arithmetic only, not `and` / `or`.
+- The statements of the chosen branch take the block's place; the other
+  branch is dropped (it must still parse). `else` may start the line
+  after the `}`; `else if` chains.
+- `if` may appear at top level, in a pattern body, in a section body and
+  in a song body; its branches hold statements of that same kind.
+
+Errors: a name that is not a compile-time constant (`'x' is not a
+compile-time constant`), a pitch used as the whole condition, a pitch
+compared with a number, division by zero.
+
+### Loops: `for x in [..] { ... }`, `for i in a..b { ... }`
+
+```
+pattern arp(notes, steps) {
+  for i in 0..steps {
+    for n in notes { note n : 1/8 @ 0.5 + i / 8 }
+  }
+}
+pattern walk { for p in [C3, E3, G3, A3] { note p : 1/4 } }
+for k in 0..4 { play lead arp([C4, E4, G4], 2) at bar 1 + k transpose k * 2 }
+section low { for b in 1..3 { play bass walk at bar b } }
+song { for t in [0, 5] { low transpose t } }
+```
+
+- `a..b` runs over the integers `a, a+1, ..., b-1` (the end is
+  excluded; `a..a` is empty). The bounds are compile-time integers. A
+  list holds pitches, numbers or expressions; a list parameter can be
+  looped over by name.
+- The body is copied once per value with the loop variable replaced by
+  the value, exactly as if written out. The variable is visible only in
+  the body and hides a parameter or `let` of the same name.
+- `for` may appear wherever `if` may. A pattern, section or `let`
+  declared inside a loop body would be declared twice, so loops are for
+  notes, `play` lines and song items.
+
+Errors: a range with non-integer bounds or more than 10000 values, a
+loop over a name that is not a list, and loops that together produce
+more than 200000 statements. The usual per-pattern event limit
+(`MAX_UNROLLED_EVENTS`) still applies after expansion.
+
+See `examples/features/param_patterns.tune`, `conditionals.tune` and
+`loops.tune`.

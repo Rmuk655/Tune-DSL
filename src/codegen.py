@@ -23,9 +23,12 @@ import mixing
 import reference as ref
 from semantic import SemanticResult, beat_to_sec, has_pitch_mod
 
-WAVEFORM_ID = {"sine": 0, "square": 1, "saw": 2, "triangle": 3, "pulse": 4, "noise": 5}
-# band-limited (polyBLEP) variants, used when result.bandlimit (reference.blep_params)
-BL_WAVEFORM_ID = {"saw": 6, "square": 7, "pulse": 8}
+WAVEFORM_ID = {"sine": 0, "square": 1, "saw": 2, "triangle": 3, "pulse": 4, "noise": 5,
+               # timbres (reference.timbre_sample)
+               "supersaw": 9, "warmpad": 10, "subbass": 11, "epiano": 12}
+# band-limited (polyBLEP) variants, used when result.bandlimit (reference.blep_params);
+# the supersaw keeps its id and runs polyBLEP when dt > 0
+BL_WAVEFORM_ID = {"saw": 6, "square": 7, "pulse": 8, "supersaw": 9}
 
 
 class CppBackendError(Exception):
@@ -60,7 +63,8 @@ def check_unsupported_features(result, backend: str, error_cls):
         ("kit", any(i.is_drums for i in used)
          or any(getattr(ev, "drum", None) for ev in backend_events(result))),
         ("pan", result.stereo or any(i.pan != 0 for i in infos.values())),
-        ("track_effects", any(i.effects for i in infos.values())),
+        ("track_effects", any(i.effects for i in infos.values())
+         or any(getattr(t, "effects", None) for t in result.tracks)),
         ("reverb", any(name == "reverb" for name, _ in (result.effects or []))),
     )
     for feature, used_here in checks:
@@ -143,7 +147,7 @@ def _info_of(result, name):
 def _per_track(result) -> bool:
     """reference.render_tracks' choice between the shared-buffer path and
     per-track stems."""
-    if result.stereo:
+    if result.stereo or any(getattr(t, "effects", None) for t in result.tracks):
         return True
     for name in {t.instrument for t in result.tracks}:
         info = _info_of(result, name)
@@ -357,6 +361,8 @@ def generate_cpp(result: SemanticResult, sample_rate: int = 44100) -> str:
     all_events = backend_events(result)
     stereo = bool(result.stereo)
     per_track = _per_track(result)
+    # SemanticResult.__post_init__ fills these
+    assert result.tracks is not None and result.instrument_info is not None
     kit_index = {}
     mods = {"rows": [], "pts": []}
     event_rows, track_rows, fx_rows = [], [], []
@@ -372,14 +378,17 @@ def generate_cpp(result: SemanticResult, sample_rate: int = 44100) -> str:
                 if row is not None:
                     event_rows.append(row)
             fx_lo = len(fx_rows)
-            fx_rows += _effect_rows(info.effects if info is not None else [], sample_rate)
+            fx_rows += _effect_rows((list(info.effects) if info is not None else [])
+                                    + list(getattr(track, "effects", None) or []), sample_rate)
             pan = info.pan if info is not None else 0.0
             angle = (pan + 1.0) * math.pi / 4.0
             left, right = (math.cos(angle), math.sin(angle)) if stereo else (1.0, 0.0)
             track_rows.append(f"    {{ {ev_lo}, {len(event_rows)}, {fx_lo}, {len(fx_rows)}, "
                               f"{left!r}, {right!r}, @MIX_{len(track_rows)}@ }},")
     else:
-        gains = {name: info.gain for name, info in result.instrument_info.items()}
+        # keyed by str; looked up with ev.instrument, which may be None (-> 1.0)
+        gains: dict[str | None, float] = {
+            name: info.gain for name, info in result.instrument_info.items()}
         for ev in all_events:
             row = _event_row(ev, gains.get(getattr(ev, "instrument", None), 1.0),
                              kit_index, result, sample_rate, mods)
@@ -420,7 +429,7 @@ def generate_cpp(result: SemanticResult, sample_rate: int = 44100) -> str:
         seed = kit_seed(name)
         part_lo = len(part_rows)
         glide = (0, 0.0, 0.0, 1.0, 0.0, 1.0)
-        noise = (0, 0.0, 1.0, 0.0)
+        noise = (0, 0.0, 1.0, 0.0, 0.0)
         if kind == 9:
             _, partials, g, nz = kit_recipe(name, tune)
             for f, amp, dec in partials:
@@ -457,7 +466,7 @@ def generate_cpp(result: SemanticResult, sample_rate: int = 44100) -> str:
         "@GLOBAL_FX_LO@": str(global_lo),
         "@NUM_KITS@": str(len(kit_rows)),
         "@KITS@": block(kit_rows, "{ 0, 0, 1.0, 0ULL, 0.0, 0.0, 0, 0, "
-                                  "0, 0.0, 0.0, 1.0, 0.0, 1.0, 0, 0.0, 1.0, 0.0 }"),
+                                  "0, 0.0, 0.0, 1.0, 0.0, 1.0, 0, 0.0, 1.0, 0.0, 0.0 }"),
         "@NUM_PARTS@": str(len(part_rows)),
         "@PARTS@": block(part_rows, "{ 0.0, 0.0, 1.0 }"),
         "@NUM_BQS@": str(len(bq_rows)),
@@ -584,12 +593,12 @@ struct Track { int ev_lo, ev_hi, fx_lo, fx_hi; double left, right; int bq_lo, bq
 
 // kind 9 (Indian pieces) also uses: parts[part_lo, part_hi) damped sines,
 // an optional glide (bass-head sine f0 -> f1) and an optional noise burst
-// (amp, decay, highpass Hz or 0); see indian_kit.kit_recipe.
+// (amp, decay, highpass Hz or 0, lowpass Hz or 0); see indian_kit.kit_recipe.
 struct Kit {
     int kind; long n; double length; unsigned long long seed; double p0, p1;
     int part_lo, part_hi;
     int has_glide; double g_f0, g_f1, g_sweep, g_amp, g_dec;
-    int has_noise; double n_amp, n_dec, n_hp;
+    int has_noise; double n_amp, n_dec, n_hp, n_lp;
 };
 struct Part { double w, amp, dec; };   // w = 2*pi*f
 
@@ -731,6 +740,49 @@ template <> __attribute__((SYNTH_MATH)) inline double wave_sample<8>(double phas
     return (((1.0 - 2.0 * std::min(1.0, std::floor(4.0 * phase))) + poly_blep(phase, dt, idt)) - poly_blep(q, dt, idt)) + 0.5;
 }
 
+// Timbres (reference.timbre_sample): raw is the unwrapped phase, t the time
+// since the note start; detuned voices run at frac(raw * ratio + offset).
+__attribute__((SYNTH_MATH)) static inline double frac_voice(double raw, double ratio, double offset) {
+    double q = raw * ratio + offset;
+    return q - std::floor(q);
+}
+__attribute__((SYNTH_MATH)) static inline double soft_voice(double p) {
+    double s = std::sin(2.0 * M_PI * p);
+    double c = std::cos(2.0 * M_PI * p);
+    double h2 = (s + s) * c;
+    double h3 = s * (3.0 - 4.0 * (s * s));
+    return (s + 0.25 * h2) + 0.08 * h3;
+}
+template <int W> __attribute__((SYNTH_MATH)) inline double timbre_sample(double raw, double phase, double t, double dt, double idt);
+template <> __attribute__((SYNTH_MATH)) inline double timbre_sample<9>(double raw, double phase, double, double dt, double idt) {
+    // supersaw; dt = idt = 0 makes poly_blep 0 (no --bandlimit)
+    double p1 = frac_voice(raw, 1.007, 0.31);
+    double p2 = frac_voice(raw, 0.993, 0.67);
+    double s0 = (2.0 * phase - 1.0) - poly_blep(phase, dt, idt);
+    double s1 = (2.0 * p1 - 1.0) - poly_blep(p1, dt, idt);
+    double s2 = (2.0 * p2 - 1.0) - poly_blep(p2, dt, idt);
+    return ((s0 + 0.7 * s1) + 0.7 * s2) * 0.42;
+}
+template <> __attribute__((SYNTH_MATH)) inline double timbre_sample<10>(double raw, double phase, double, double, double) {
+    double v0 = soft_voice(phase);
+    double v1 = soft_voice(frac_voice(raw, 1.004, 0.23));
+    double v2 = soft_voice(frac_voice(raw, 0.996, 0.61));
+    return ((v0 + 0.4 * v1) + 0.4 * v2) * 0.5;
+}
+template <> __attribute__((SYNTH_MATH)) inline double timbre_sample<11>(double raw, double phase, double, double, double) {
+    double s = std::sin(2.0 * M_PI * phase);
+    double c = std::cos(2.0 * M_PI * phase);
+    double sub = std::sin(2.0 * M_PI * frac_voice(raw, 0.5, 0.0));
+    double h2 = (s + s) * c;
+    double h3 = s * (3.0 - 4.0 * (s * s));
+    return (((s + 0.5 * sub) + 0.3 * h2) + 0.15 * h3) * 0.7;
+}
+template <> __attribute__((SYNTH_MATH)) inline double timbre_sample<12>(double, double phase, double t, double, double) {
+    double a = 2.0 * M_PI * phase;
+    double index = 0.3 + 1.6 * std::exp(-6.907755278982137 * t / 0.8);
+    return std::sin(a + index * std::sin(a)) * std::exp(-6.907755278982137 * t / 3.0);
+}
+
 // One note into buf[0, len): phase (plain f*t, or the slide integral
 // f0*t + (f-f0)*t^2/(2T)), waveform, then the attack/release envelope
 // exactly as numpy.linspace builds it (step*k + start, last point set to
@@ -757,12 +809,16 @@ void synth_note(double* __restrict buf, long len, double f, double f0, double tw
         double raw = SLIDE ? f0 * t + (df * (t * t)) / two_T : f * t;
         double phase = raw - std::floor(raw);
         double sdt = dt, sidt = idt;
-        if constexpr (SLIDE && W >= 6) {
-            // band-limited glide: per-sample step f0 + (f-f0)*t/T (reference._mix_events)
-            sdt = std::min((f0 + (df * t) / T) / SAMPLE_RATE, 0.5);
-            sidt = 1.0 / sdt;
+        if constexpr (SLIDE && W >= 6 && W <= 9) {
+            // band-limited glide: per-sample step f0 + (f-f0)*t/T (reference._mix_events);
+            // a supersaw without --bandlimit (dt == 0) keeps dt = idt = 0
+            double m = std::min((f0 + (df * t) / T) / SAMPLE_RATE, 0.5);
+            sdt = dt > 0.0 ? m : dt;
+            sidt = dt > 0.0 ? 1.0 / m : idt;
         }
-        double w = wave_sample<W>(phase, (uint32_t)(start + s), sdt, sidt);
+        double w;
+        if constexpr (W >= 9) w = timbre_sample<W>(raw, phase, t, sdt, sidt);
+        else w = wave_sample<W>(phase, (uint32_t)(start + s), sdt, sidt);
         double att = s == a_last ? 1.0 : (double)s * a_step;
         double rel = s == r_last ? 0.0 : (double)(s - r0) * r_step + 1.0;
         double env = s < na ? att : 1.0;
@@ -801,12 +857,16 @@ void synth_mod(double* __restrict buf, long len, const Ev& e, const Mod& m) {
         acc = acc + step;
         double phase = raw - std::floor(raw);
         double sdt = e.dt, sidt = e.idt;
-        if constexpr (W >= 6) {
-            // band-limited: per-sample step (reference.blep_step)
-            sdt = std::min(step, 0.5);
-            sidt = 1.0 / sdt;
+        if constexpr (W >= 6 && W <= 9) {
+            // band-limited: per-sample step (reference.blep_step); a
+            // supersaw without --bandlimit (dt == 0) keeps dt = idt = 0
+            double m = std::min(step, 0.5);
+            sdt = e.dt > 0.0 ? m : e.dt;
+            sidt = e.dt > 0.0 ? 1.0 / m : e.idt;
         }
-        double w = wave_sample<W>(phase, (uint32_t)(e.start + s), sdt, sidt);
+        double w;
+        if constexpr (W >= 9) w = timbre_sample<W>(raw, phase, t, sdt, sidt);
+        else w = wave_sample<W>(phase, (uint32_t)(e.start + s), sdt, sidt);
         double att = s == a_last ? 1.0 : (double)s * a_step;
         double rel = s == r_last ? 0.0 : (double)(s - r0) * r_step + 1.0;
         double env = s < na ? att : 1.0;
@@ -829,6 +889,10 @@ static void synth_mod_dispatch(std::vector<double>& b, const Ev& e) {
         case 6: synth_mod<6>(p, len, e, m); break;
         case 7: synth_mod<7>(p, len, e, m); break;
         case 8: synth_mod<8>(p, len, e, m); break;
+        case 9: synth_mod<9>(p, len, e, m); break;
+        case 10: synth_mod<10>(p, len, e, m); break;
+        case 11: synth_mod<11>(p, len, e, m); break;
+        case 12: synth_mod<12>(p, len, e, m); break;
     }
 }
 
@@ -846,6 +910,10 @@ static void synth_dispatch(std::vector<double>& b, const Ev& e) {
         case 6: synth_note<6, SLIDE>(p, len, e.freq, e.freq0, e.two_T, e.start, e.n, e.attack, e.release, e.amp, e.dt, e.idt); break;
         case 7: synth_note<7, SLIDE>(p, len, e.freq, e.freq0, e.two_T, e.start, e.n, e.attack, e.release, e.amp, e.dt, e.idt); break;
         case 8: synth_note<8, SLIDE>(p, len, e.freq, e.freq0, e.two_T, e.start, e.n, e.attack, e.release, e.amp, e.dt, e.idt); break;
+        case 9: synth_note<9, SLIDE>(p, len, e.freq, e.freq0, e.two_T, e.start, e.n, e.attack, e.release, e.amp, e.dt, e.idt); break;
+        case 10: synth_note<10, SLIDE>(p, len, e.freq, e.freq0, e.two_T, e.start, e.n, e.attack, e.release, e.amp, e.dt, e.idt); break;
+        case 11: synth_note<11, SLIDE>(p, len, e.freq, e.freq0, e.two_T, e.start, e.n, e.attack, e.release, e.amp, e.dt, e.idt); break;
+        case 12: synth_note<12, SLIDE>(p, len, e.freq, e.freq0, e.two_T, e.start, e.n, e.attack, e.release, e.amp, e.dt, e.idt); break;
     }
 }
 
@@ -1451,6 +1519,7 @@ static std::vector<double> kit_voice(const Kit& k) {
         }
         if (k.has_noise) {
             std::vector<double> h = k.n_hp > 0 ? highpassed(noise, k.n_hp) : noise;
+            if (k.n_lp > 0) fx_lowpass(h, k.n_lp);
             for (long i = 0; i < n; ++i) {
                 double t = (double)i / SAMPLE_RATE;
                 wave[i] = wave[i] + k.n_amp * h[i] * decay_env(t, k.n_dec);

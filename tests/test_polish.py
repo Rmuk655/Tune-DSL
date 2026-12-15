@@ -46,7 +46,7 @@ BL_SRC = ("instrument a = saw\ninstrument b = square pan -0.4\ninstrument c = pu
 def an(src, bandlimit=False):
     r = analyze(parse(src))
     if bandlimit:
-        r.bandlimit = True
+        setattr(r, "bandlimit", True)   # optional flag, read with getattr; not a SemanticResult field
     return r
 
 
@@ -58,6 +58,7 @@ def chans(buf):
 def alias_db(wf, note, bandlimit):
     r = an(f"instrument a = {wf}\npattern p {{ note {note} : 4 }}\nplay a p\n", bandlimit)
     x = ref.render_program(r).astype(np.float64)
+    assert r.tracks is not None
     f0 = r.tracks[0].events[0].freq_hz
     x = x[4410:4410 + 65536] * np.hanning(65536)
     s = np.abs(np.fft.rfft(x)) ** 2
@@ -171,7 +172,7 @@ def test_polish_respects_program_master():
 def test_bandlimit_off_is_unchanged():
     r = an(BL_SRC)
     a = ref.render_program(r)
-    r.bandlimit = False
+    setattr(r, "bandlimit", False)
     assert np.array_equal(a, ref.render_program(r))
 
 
@@ -194,7 +195,7 @@ def test_bandlimit_softens_the_jumps():
     # spreads the step over two samples
     r = an("instrument a = saw\npattern p { note C5 : 2 }\nplay a p\n")
     naive = np.abs(np.diff(ref.render_program(r).astype(np.float64))).max()
-    r.bandlimit = True
+    setattr(r, "bandlimit", True)
     bl = np.abs(np.diff(ref.render_program(r).astype(np.float64))).max()
     assert bl < 0.8 * naive
 
@@ -202,12 +203,17 @@ def test_bandlimit_softens_the_jumps():
 def test_blep_params():
     r = an("instrument a = saw\ninstrument b = sine\npattern p { note A4 : 1  slide A5 : 1 }\n"
            "play a p\nplay b p\n")
+    assert r.tracks is not None
     saw, sine = r.tracks[0].events, r.tracks[1].events
     assert ref.blep_params(saw[0], False) is None
     assert ref.blep_params(sine[0], True) is None
-    dt, idt = ref.blep_params(saw[0], True)
+    saw0 = ref.blep_params(saw[0], True)
+    assert saw0 is not None
+    dt, idt = saw0
     assert dt == 440.0 / 44100 and idt == 1.0 / dt
-    assert ref.blep_params(saw[1], True)[0] == max(saw[1].freq_hz, saw[1].slide_from_freq) / 44100
+    saw1 = ref.blep_params(saw[1], True)
+    assert saw1 is not None
+    assert saw1[0] == max(saw[1].freq_hz, saw[1].slide_from_freq) / 44100
 
 
 def read_wav(path):
@@ -301,6 +307,7 @@ def test_cli_polish_same_on_python_and_cpp(tmp_path):
 def test_bandlimited_pulse_is_zero_mean():
     src = "instrument a = pulse\npattern p { note C3 : 4 }\nplay a p\n"
     r = an(src, True)
+    assert r.tracks is not None
     ev = r.tracks[0].events[0]
     n = 44100
     phase = np.mod(ev.freq_hz * np.arange(n) / 44100, 1.0)
@@ -313,6 +320,7 @@ def test_bandlimit_step_follows_the_pitch():
     # a slide: the per-sample step grows from f1/sr to f2/sr
     src = "instrument a = saw\npattern p { note C3 : 1  slide C6 : 2 }\nplay a p\n"
     r = an(src, True)
+    assert r.tracks is not None
     ev = r.tracks[0].events[1]
     n = 1000
     t = np.arange(n) / 44100

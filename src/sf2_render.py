@@ -556,6 +556,9 @@ def render_sf2(result: SemanticResult, soundfont=None,
     if not os.path.isfile(soundfont):
         raise Sf2RenderError(f"soundfont not found: {soundfont}")
 
+    # SemanticResult.__post_init__ fills these
+    assert result.tracks is not None and result.instrument_info is not None
+    assert result.total_sec is not None
     tracks = [t for t in result.tracks if any(not is_rest(ev) for ev in t.events)]
     if not tracks:
         return np.zeros((0, 2), dtype=np.float32)
@@ -573,11 +576,18 @@ def render_sf2(result: SemanticResult, soundfont=None,
     played = list(dict.fromkeys(t.instrument for t in tracks))
 
     def own_stem(n):
+        assert result.instrument_info is not None  # asserted above; closures lose narrowing
         info = result.instrument_info[n]
         return bool(info.effects) or mixing.has_track_mixing(info)
-    fx_stems = [[n] for n in played if own_stem(n)]
-    dry = [n for n in played if not own_stem(n)]
-    stems = fx_stems + ([dry] if dry else [])
+    # a track with scoped (`with`) effects is a stem of its own
+    plain = [t for t in tracks if not getattr(t, "effects", None)]
+    plain_played = list(dict.fromkeys(t.instrument for t in plain))
+    fx_stems = [([n], [t for t in plain if t.instrument == n],
+                 result.instrument_info[n].effects) for n in plain_played if own_stem(n)]
+    dry = [n for n in plain_played if not own_stem(n)]
+    stems = fx_stems + ([(dry, [t for t in plain if t.instrument in dry], [])] if dry else [])
+    stems += [([t.instrument], [t], ref.track_effects(result, t))
+              for t in tracks if getattr(t, "effects", None)]
 
     programs = {(result.instrument_info[n].program or 1) - 1 for n in played
                 if not result.instrument_info[n].is_drums}
@@ -593,12 +603,10 @@ def render_sf2(result: SemanticResult, soundfont=None,
     bus_l = [np.zeros(0) for _ in buses]
     bus_r = [np.zeros(0) for _ in buses]
     pieces = {}
-    for names in stems:
-        stem = _render_stem(tsf, sf_source, result, names,
-                            [t for t in tracks if t.instrument in names],
+    for names, stem_tracks, effects in stems:
+        stem = _render_stem(tsf, sf_source, result, names, stem_tracks,
                             channel_of, total_frames, sample_rate, gain_max, tabla,
                             mridangam)
-        effects = result.instrument_info[names[0]].effects if len(names) == 1 else []
         if effects:
             stem = _apply_effects_stereo(stem, effects, sample_rate)
         info = result.instrument_info[names[0]]
@@ -629,9 +637,10 @@ def render_sf2(result: SemanticResult, soundfont=None,
 
     mv = getattr(result, "master_volume", None)
     mv_pieces = mixing.automation_pieces(mv, sample_rate) if mv else None
-    if getattr(result, "master", None) is not None:
+    master = getattr(result, "master", None)
+    if master is not None:
         left, right = mixing.master_bus([mix[:, 0].copy(), mix[:, 1].copy()],
-                                        result.master, sample_rate, volume=mv_pieces)
+                                        master, sample_rate, volume=mv_pieces)
         return np.stack([left, right], axis=1).astype(np.float32)
     if mv_pieces:
         mix = np.stack([mixing.apply_automation(mix[:, 0].copy(), mv_pieces),

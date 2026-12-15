@@ -6,7 +6,7 @@ and codegen stages can all import the same shapes without coupling.
 """
 
 from dataclasses import dataclass, field
-from typing import List, Union
+from typing import List, Optional, Tuple, Union
 
 
 # ---- expressions ----
@@ -30,6 +30,7 @@ class Pitch:
     name: str  # e.g. "C4", "Cs4", "Bb3"
     line: int = 0
     col: int = 0
+    is_var: bool = False   # a pattern parameter or loop variable, not a pitch literal
 
 
 @dataclass
@@ -70,9 +71,9 @@ class TempoRampStmt:
     line: int = 0
     start: object = None      # start tempo (expr) for `tempo A to B`; None for accel/rit
     kind: str = "tempo"       # 'tempo' | 'accel' | 'rit'
-    over: object = None       # ('bars' | 'beats', expr), or None with `from ... to`
-    at: object = None         # start position tuple, or None -> beat 0 / song cursor
-    until: object = None      # end position tuple of `from ... to <pos>`, else None
+    over: Optional[Tuple[str, object]] = None  # ('bars' | 'beats', expr), or None with `from ... to`
+    at: Optional[tuple] = None  # start position tuple, or None -> beat 0 / song cursor
+    until: Optional[tuple] = None  # end position tuple of `from ... to <pos>`, else None
 
 
 @dataclass
@@ -94,7 +95,7 @@ class InstrumentDecl:
     pan: object = None        # expr (-1 left .. 1 right) or None -> 0.0
     program: object = None    # expr (1-based GM program) or None
     vibrato: object = None    # VibratoSpec or None -> no default vibrato
-    tune: object = None       # pitch name (kit only: tabla/mridangam tuning) or None
+    tune: Optional[str] = None  # pitch name (kit only: tabla/mridangam tuning) or None
 
 
 @dataclass
@@ -109,6 +110,9 @@ class PatternDecl:
     name: str
     body: List[object] = field(default_factory=list)
     line: int = 0
+    effects: List["EffectStmt"] = field(default_factory=list)  # `with ...`: scoped to its plays
+    params: List[str] = field(default_factory=list)  # `pattern riff(root, vel)`
+    call_line: int = 0  # an instance of a template: line of the call that made it
 
 
 @dataclass
@@ -120,13 +124,15 @@ class PlayStmt:
     transpose: object = None  # expr (semitones) or None
     repeat: object = None     # expr (play count) or None -> 1
     vel: object = None        # expr (velocity multiplier) or None -> 1.0
+    effects: List["EffectStmt"] = field(default_factory=list)  # `with ...`: this play only
+    args: Optional[list] = None  # `play lead riff(C4, 0.8)`: argument nodes, or None
 
 
 @dataclass
 class SectionDecl:
     name: str
     bars: object = None       # expr or None -> length from its plays
-    plays: List[object] = field(default_factory=list)
+    plays: List[PlayStmt] = field(default_factory=list)
     line: int = 0
 
 
@@ -210,6 +216,7 @@ class UseStmt:
     transpose: object = None  # expr (semitones) or None
     velocity: object = None   # expr (velocity multiplier) or None
     line: int = 0
+    args: Optional[list] = None  # `use riff(C4, 0.8)`: argument nodes, or None
 
 
 @dataclass
@@ -225,7 +232,7 @@ class EffectStmt:
     name: str
     args: List[object] = field(default_factory=list)
     line: int = 0
-    target: str = None        # `on <instrument>`, or None -> master bus
+    target: Optional[str] = None        # `on <instrument>`, or None -> master bus
 
 
 @dataclass
@@ -252,7 +259,7 @@ class HumanizeStmt:
     timing_ms: bool = False   # True when the timing was written in milliseconds
     velocity: object = None   # expr (relative velocity spread) or None -> 0
     seed: object = None       # expr (integer) or None -> 1
-    target: str = None        # `on <instrument>`, or None -> every instrument
+    target: Optional[str] = None        # `on <instrument>`, or None -> every instrument
     line: int = 0
 
 
@@ -263,7 +270,7 @@ class EqStmt:
     freq: object
     gain: object = None       # expr (dB) or None
     q: object = None          # expr or None -> 0.7071
-    target: str = None        # `on <instrument>`, or None -> master bus
+    target: Optional[str] = None        # `on <instrument>`, or None -> master bus
     line: int = 0
 
 
@@ -272,7 +279,7 @@ class CompressStmt:
     """`compress <opt>* [on <instrument>]`; opts maps option word -> expr."""
     opts: dict = field(default_factory=dict)
     units_ms: dict = field(default_factory=dict)   # time option -> True if written in ms
-    target: str = None        # `on <instrument>`, or None -> master bus (glue)
+    target: Optional[str] = None        # `on <instrument>`, or None -> master bus (glue)
     line: int = 0
 
 
@@ -283,14 +290,14 @@ class DuckStmt:
     pieces: List[str] = field(default_factory=list)
     opts: dict = field(default_factory=dict)
     units_ms: dict = field(default_factory=dict)
-    target: str = None
+    target: Optional[str] = None
     line: int = 0
 
 
 @dataclass
 class MasterStmt:
     """`master [<preset>] <opt>*`."""
-    preset: str = None
+    preset: Optional[str] = None
     opts: dict = field(default_factory=dict)
     units_ms: dict = field(default_factory=dict)
     line: int = 0
@@ -304,7 +311,7 @@ class AutomateStmt:
     level: expr in dB, or None for -inf."""
     param: str
     points: List[tuple] = field(default_factory=list)   # [(pos, level, line)]
-    target: str = None        # `on <instrument>`, or None -> master bus
+    target: Optional[str] = None        # `on <instrument>`, or None -> master bus
     line: int = 0
 
 
@@ -314,8 +321,8 @@ class FadeStmt:
     direction: str            # 'in' or 'out'
     length: object            # expr
     unit: str                 # 'bars', 'beats', 's' or 'ms'
-    at: tuple = None          # start position like an automation point, or None
-    target: str = None
+    at: Optional[tuple] = None          # start position like an automation point, or None
+    target: Optional[str] = None
     line: int = 0
 
 
@@ -335,6 +342,42 @@ class SendStmt:
     bus: str
     level: object = None      # expr (dB) or None -> 0 dB
     pre: bool = False         # True: before the volume automation
+    line: int = 0
+
+
+# ---- compile-time constructs (expanded away by expand.py before analysis) ----
+
+@dataclass
+class ListLit:
+    """`[C4, E4, G4]` or `[1, 2, 3]`: a pattern argument or a `for` list."""
+    items: List[object] = field(default_factory=list)
+    line: int = 0
+
+
+@dataclass
+class RangeLit:
+    """`a..b`: the integers a, a+1, ..., b-1 (end excluded)."""
+    start: object
+    end: object
+    line: int = 0
+
+
+@dataclass
+class IfStmt:
+    """`if <cond> { ... } [else { ... }]`; else_body holds an `else if` as
+    a single nested IfStmt."""
+    cond: object
+    then_body: List[object] = field(default_factory=list)
+    else_body: List[object] = field(default_factory=list)
+    line: int = 0
+
+
+@dataclass
+class ForStmt:
+    """`for <var> in [..] | a..b | <list param> { ... }`."""
+    var: str
+    iterable: object          # ListLit, RangeLit or Ident (a list parameter)
+    body: List[object] = field(default_factory=list)
     line: int = 0
 
 

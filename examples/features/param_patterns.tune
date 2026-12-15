@@ -1,0 +1,19 @@
+# Feature demo: parameterized patterns. A pattern takes parameters (a root
+# pitch, a velocity, a repeat count, a list of notes) and every call with
+# new arguments makes its own copy at compile time.
+tempo 104
+
+instrument lead = triangle
+instrument bass = saw gain 0.6
+
+pattern riff(root, vel) {
+  note root : 1/4 @ vel
+  chord [root, G4] : 1/4 @ vel * 0.8
+  rest : 1/2
+}
+pattern pulse(root, n) { repeat n { note root : 1/4 @ 0.7 } }
+pattern verse { use riff(C4, 0.9)  use riff(E4, 0.6)  use riff(C4, 0.9) transpose 5 }
+
+play lead verse
+play bass pulse(C2, 8) transpose 0
+play bass pulse(F2, 4) at bar 3

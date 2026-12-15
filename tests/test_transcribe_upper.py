@@ -168,7 +168,7 @@ def test_level_scores_scales_only_faint_songs(monkeypatch):
     gain = out[id(cands[0])] / faint[id(cands[0])]
     assert gain > 1.0 and all(v <= 1.0 for v in out.values())
     # order is kept
-    assert sorted(out, key=out.get) == sorted(faint, key=faint.get)
+    assert sorted(out, key=out.__getitem__) == sorted(faint, key=faint.__getitem__)
     loud = {id(q): 0.7 + 0.03 * i for i, q in enumerate(cands)}
     assert tp._level_scores(dict(loud), cands) == loud
     monkeypatch.setattr(tp, "SAL_LEVEL", False)

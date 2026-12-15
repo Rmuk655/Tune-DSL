@@ -96,7 +96,9 @@ of code actually does.
   This is documented and doesn't affect any current example (nothing
   plays one pattern with two instruments), but a cache keyed on the
   `(instrument, pattern)` pair instead of just `pattern` would remove
-  the sharp edge entirely and is the more correct design.
+  the sharp edge entirely and is the more correct design. (Fixed
+  2026-12-14: `note_events[(instrument, pattern)]` now gives each player
+  its own view; rendering had used per-play tracks since ARCH-011.)
 
 ## 9.4 Overall
 

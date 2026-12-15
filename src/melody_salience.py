@@ -37,7 +37,7 @@ import hashlib
 import os
 import sys
 import threading
-from typing import List, Optional, Tuple
+from typing import Any, Callable, List, Optional, Tuple, cast
 
 import numpy as np
 
@@ -128,10 +128,15 @@ def load_weights(path: Optional[str] = None):
     layers = []
     with h5py.File(path, "r") as f:
         g = f["model_weights"] if "model_weights" in f else f
-        names = [n.decode() if isinstance(n, bytes) else n for n in g.attrs["layer_names"]]
+        assert isinstance(g, h5py.Group)  # a Keras weights file: a group of layer groups
+        # attrs values are arrays of names; the h5py stubs also allow Empty
+        names = [n.decode() if isinstance(n, bytes) else n
+                 for n in cast(np.ndarray, g.attrs["layer_names"])]
         for name in names:
             grp = g[name]
-            wnames = [w.decode() if isinstance(w, bytes) else w for w in grp.attrs["weight_names"]]
+            assert isinstance(grp, h5py.Group)  # one group per layer
+            wnames = [w.decode() if isinstance(w, bytes) else w
+                      for w in cast(np.ndarray, grp.attrs["weight_names"])]
             if not wnames:
                 continue      # input and lambda layers carry no weights
             arrs = {w.split("/")[-1].split(":")[0]: np.asarray(grp[w], dtype=np.float32)
@@ -163,12 +168,14 @@ def load_weights(path: Optional[str] = None):
 def _next_fast(n: int) -> int:
     try:
         from scipy.fft import next_fast_len
-        return int(next_fast_len(int(n)))
+        # the scipy stub is a `pass` placeholder (inferred None); it returns an int
+        return int(cast(int, next_fast_len(int(n))))
     except ImportError:
         return int(2 ** int(np.ceil(np.log2(max(1, n)))))
 
 
-def _fft():
+def _fft() -> Tuple[Callable[..., Any], Callable[..., Any]]:
+    # Any: the scipy.fft stubs type rfft/ifft results as Dispatchable tuples
     try:
         import scipy.fft as f
         return (lambda a, n=None: f.rfft(a, n, workers=-1),
@@ -307,7 +314,7 @@ def _stack_taps(x, kf, kt, pad_t, fill=None, ws=None):
 def _sgemm():
     try:
         from scipy.linalg import blas
-        return blas.sgemm
+        return getattr(blas, "sgemm")  # generated at import: not in the scipy stubs
     except ImportError:
         return None
 
@@ -384,7 +391,8 @@ def _kernel_fft(kern, nfft):
     return np.conj(rfft(kern.reshape(kf, kt * cin, cout), nfft, axis=0)).astype(np.complex64)
 
 
-def _rfft_pair():
+def _rfft_pair() -> Tuple[Callable[..., Any], Callable[..., Any]]:
+    # Any: the scipy.fft stubs type rfft/irfft results as Dispatchable tuples
     try:
         import scipy.fft as f
         return (lambda a, n, axis: f.rfft(a, n, axis=axis, workers=-1),

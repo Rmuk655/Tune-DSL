@@ -1,0 +1,20 @@
+# Feature demo: compile-time for loops over lists (`for p in [..]`) and
+# integer ranges (`for i in a..b`, end excluded). Each value makes a copy
+# of the loop body.
+tempo 120
+
+instrument lead = triangle
+instrument bass = saw gain 0.6
+
+pattern arp(notes, steps) {
+  for i in 0..steps {
+    for n in notes { note n : 1/8 @ 0.5 + i / 8 }
+  }
+}
+pattern walk { for p in [C3, E3, G3, A3] { note p : 1/4 } }
+
+for k in 0..4 {
+  play lead arp([C4, E4, G4], 2) at bar 1 + k transpose k * 2
+}
+section low { for b in 1..3 { play bass walk at bar b } }
+song { for t in [0, 5] { low transpose t } }

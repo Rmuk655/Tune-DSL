@@ -129,6 +129,16 @@ def test_kit_piece(tmp_path, piece):
 
 
 @requires_mlir
+@pytest.mark.parametrize("stroke", ["na", "tin", "tun", "ge", "ka", "dha", "dhin"])
+def test_tuned_tabla_stroke(tmp_path, stroke):
+    # each tabla stroke on a tuned kit, three velocities, overlapping rings
+    src = (f"tempo 132\ninstrument d = kit tune C4 gain 0.8\n"
+           f"pattern b {{ hit {stroke} : 1/4 @ 0.3  hit {stroke} : 1/4 @ 0.7  hit {stroke} : 1/2 }}\n"
+           f"play d b\n")
+    assert mlir_vs_python(tmp_path, src)[1] <= TOL
+
+
+@requires_mlir
 def test_kit_tail_past_song_end_grows_buffer(tmp_path):
     # a crash rings 1.2 s, far past the 1/16-beat song end
     src = "instrument d = kit gain 0.8\npattern b { hit [crash, kick] : 1/16 }\nplay d b\n"

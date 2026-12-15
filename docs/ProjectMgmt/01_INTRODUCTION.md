@@ -107,24 +107,30 @@ instrument presets; a web GUI.
 **Explicitly out of scope for v1** (see
 [05_LANGUAGE_EVOLUTION.md](../language/05_LANGUAGE_EVOLUTION.md) for the
 full, frozen boundary list): runtime variables/loops over data,
-conditionals, functions/parameters, multiple simultaneous tempos or
+conditionals, functions/parameters, multiple simultaneous tempos,
 tempo changes mid-song, per-`play` effect scoping, any notion of stereo
-panning, and true physical-modeling instrument timbres (the
+panning (v2 later added tempo changes and ramps, per-instrument effects
+and stereo `pan`; see
+[05_LANGUAGE_EVOLUTION.md §5.5](../language/05_LANGUAGE_EVOLUTION.md#55-v2--arrangement-extensions-implemented)),
+and true physical-modeling instrument timbres (the
 chord-sheet's instrument presets are an honest, stated approximation
 using the language's existing 6 waveforms — see
 [03_LANGUAGE_REFERENCE_MANUAL.md §6](../language/03_LANGUAGE_REFERENCE_MANUAL.md)).
 
 ## 1.6 Known Limitations
 
-Two backend asymmetries are worth calling out up front (the full list
+Two backend points are worth calling out up front (the full list
 lives in [KNOWN_BUGS.md](../testing/KNOWN_BUGS.md)):
 
-- **`slide` (frequency glide) and per-instrument `envelope` overrides
-  only render on the Python backend.** The C++ and MLIR backends detect
-  either feature in the semantic result and fail with a clear,
-  actionable error (`CppBackendError` / `MlirBackendError`) rather than
-  silently ignoring them and producing audio that doesn't match what
-  the Python backend would render for the same source.
+- **Resolved (2026-12-11): `slide` (frequency glide) and per-instrument
+  `envelope` overrides used to render only on the Python backend.** The
+  C++ and MLIR backends used to fail on them with a clear error
+  (`CppBackendError` / `MlirBackendError`). Both backends now render
+  them, along with the v2 mixing features (`pan`/stereo, `kit`,
+  per-instrument effects, `reverb`); parity with the Python reference
+  is tested at 1 LSB (C++) and 3 LSB (MLIR). Only `--renderer sf2`
+  stays Python-only, since it is a SoundFont renderer, not a synth
+  backend.
 - **The MLIR backend needs a real, version-pinned toolchain**
   (`mlir-opt-21`, `mlir-translate-21`, `llc-21`, `gcc`) that isn't
   bundled with the project and may not be present on a given machine —

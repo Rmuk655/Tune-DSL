@@ -40,13 +40,16 @@ def test_tempo_at_beat_gives_start_sec():
     assert ev.start_beat == 8.0
     assert ev.start_sec == 6.0            # 4 beats at 120 (2 s) + 4 beats at 60 (4 s)
     assert ev.dur_sec == 1.0
+    assert r.tempo_map is not None
     assert [(p.beat, p.bpm) for p in r.tempo_map] == [(0.0, 120.0), (4.0, 60.0)]
+    assert r.features is not None
     assert "tempo_map" in r.features
 
 
 def test_tempo_at_bar_uses_time_signature():
     r = run("time 3/4\ntempo 120\ntempo 60 at bar 2\ninstrument a = sine\n"
             "pattern m { note C4 : 1 }\nplay a m at bar 3\n")
+    assert r.tempo_map is not None
     assert [(p.beat, p.bpm) for p in r.tempo_map] == [(0.0, 120.0), (3.0, 60.0)]
     ev = pitched(r)[0]
     assert ev.start_beat == 6.0
@@ -78,6 +81,7 @@ def test_play_at_bar_in_three_four():
 def test_time_change_at_bar_and_sig_list():
     r = run("time 4/4\ntime 6/8 at bar 3\ninstrument a = sine\n"
             "pattern m { note C4 : 1 }\nplay a m at bar 4\n")
+    assert r.time_sigs is not None
     assert [(s.beat, s.bar, s.num, s.den) for s in r.time_sigs] == [(0.0, 1, 4, 4), (8.0, 3, 6, 8)]
     # bar 3 is 6/8 = 3 quarter beats long, so bar 4 starts at 8 + 3
     assert pitched(r)[0].start_beat == 11.0
@@ -198,9 +202,11 @@ def test_song_layout():
     # verse = 1 bar (4 beats, rounded up), chorus = 2 bars with its play at bar 2
     assert [(e.start_beat, e.midi_note) for e in evs] == [
         (0.0, 60), (4.0, 62), (12.0, 60), (20.0, 60)]
+    assert r.tempo_map is not None
     assert [(p.beat, p.bpm) for p in r.tempo_map] == [(0.0, 120.0), (8.0, 60.0)]
     assert evs[2].start_sec == 4.0 + 4.0
     assert r.total_beats == 24.0
+    assert r.features is not None
     assert "arrangement" in r.features
 
 
@@ -214,10 +220,12 @@ def test_unknown_section_in_song_is_error():
 def test_instrument_options():
     r = run("instrument bass = square envelope 0.005 0.05 gain 0.8 pan -0.2 program 34\n"
             "pattern m { note C2 : 1 }\nplay bass m\n")
+    assert r.instrument_info is not None
     info = r.instrument_info["bass"]
     assert (info.gain, info.pan, info.program) == (0.8, -0.2, 34)
     assert (info.attack_sec, info.release_sec) == (0.005, 0.05)
     assert r.stereo
+    assert r.features is not None
     assert {"gain", "pan", "program"} <= r.features
 
 
@@ -237,6 +245,7 @@ def test_kit_hits():
         (1.0, "kick", 36), (1.0, "hihat", 42), (1.5, "snare", 38)]
     assert evs[2].velocity == 0.9
     assert all(e.freq_hz is None and e.waveform == "kit" for e in evs)
+    assert r.features is not None
     assert "kit" in r.features
 
 
@@ -265,8 +274,10 @@ def test_transpose_on_kit_is_error():
 def test_track_effect_and_reverb_parse():
     r = run("effect reverb 1.8 0.25 on pad\neffect delay 0.2 0.3\n"
             "instrument pad = triangle\npattern m { note C4 : 1 }\nplay pad m\n")
+    assert r.instrument_info is not None
     assert r.instrument_info["pad"].effects == [("reverb", [1.8, 0.25])]
     assert r.effects == [("delay", [0.2, 0.3])]
+    assert r.features is not None
     assert {"reverb", "track_effects"} <= r.features
 
 
@@ -407,6 +418,7 @@ def test_section_body_several_plays_on_one_line():
            "pattern m { note E4 : 1 }\nsection s { play d h  play a m at 1 repeat 2 }\n"
            "song { s }\n")
     r = run(src)
+    assert r.tracks is not None
     assert [(t.instrument, t.pattern, t.start_beat) for t in r.tracks] == \
         [("d", "h", 0.0), ("a", "m", 1.0)]
 
@@ -419,6 +431,7 @@ def test_song_body_several_items_on_one_line():
     a, b = run(multi), run(one)
     key = lambda r: [(t.start_beat, t.transpose, [(e.start_sec, e.midi_note) for e in t.events])
                      for t in r.tracks]
+    assert b.tracks is not None
     assert key(a) == key(b) and len(b.tracks) == 4
     assert b.tempo_map == a.tempo_map and b.time_sigs == a.time_sigs
 

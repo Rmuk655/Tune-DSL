@@ -4,7 +4,9 @@ Tune DSL — Semantic analysis.
 Takes a Program AST and produces a SemanticResult:
   - tempo_bpm: float
   - instruments: {name: waveform}
-  - note_events: {pattern_name: [NoteEvent, ...]}   (repeat unrolled, flat)
+  - note_events: {pattern_name: [NoteEvent, ...]}   (repeat unrolled, flat;
+    first player's view; note_events[(instrument, pattern)] gives each
+    player's own view, ARCH-005)
   - plays: [(instrument_name, pattern_name), ...]
 
 A NoteEvent is (freq_hz | None, start_beat, duration_beats, waveform).
@@ -40,10 +42,11 @@ per-instrument effects):
      transpose, offset, repeat and velocity multiplier.
 """
 
+import difflib
 import math
 from dataclasses import dataclass, field, replace
 from fractions import Fraction
-from typing import Optional, List, Dict, Tuple
+from typing import Optional, List, Dict, Tuple, Union
 
 from ast_nodes import (
     Program, TempoStmt, TempoRampStmt, InstrumentDecl, LetStmt, PatternDecl, PlayStmt,
@@ -54,11 +57,16 @@ from ast_nodes import (
     Num, Ident, Pitch, BinOp, UnaryOp,
 )
 import mixing
+from expand import expand, ExpandError
 from indian_kit import INDIAN_KIT
 from pitch import (pitch_to_freq, pitch_to_midi, midi_to_freq, freq_to_midi,
                    midi_to_pitch_name, PitchError)
 
-VALID_WAVEFORMS = {"sine", "square", "saw", "triangle", "pulse", "noise", "kit"}
+from reference import TIMBRES
+
+VALID_WAVEFORMS = {"sine", "square", "saw", "triangle", "pulse", "noise", "kit", *TIMBRES}
+# warmpad without an `envelope` swells in and fades out slowly (seconds)
+WARMPAD_ENVELOPE = (0.3, 0.5)
 EFFECT_ARITY = {"lowpass": 1, "delay": 2, "highpass": 1, "distortion": 1, "tremolo": 2,
                 "reverb": 2}
 MAX_EFFECT_TAIL_SEC = 30.0  # longest reverb decay or delay time
@@ -98,9 +106,22 @@ TUNED_KIT_PIECES = frozenset(INDIAN_KIT)
 
 
 class SemanticError(Exception):
-    def __init__(self, msg, line=0):
+    def __init__(self, msg, line: Optional[int] = 0):
         super().__init__(f"SemanticError at line {line}: {msg}" if line else f"SemanticError: {msg}")
+        self.msg = msg
         self.line = line
+        self.called = False      # the pattern call it came from is named in msg
+
+    def note_call(self, instance: str, call_line: int):
+        """Name the (innermost) template call whose body raised this error,
+        like expansion errors do: the arguments usually need fixing."""
+        if self.called:
+            return
+        self.called = True
+        self.msg = f"{self.msg} (in {instance}, called at line {call_line})"
+        line = self.line
+        self.args = (f"SemanticError at line {line}: {self.msg}" if line
+                     else f"SemanticError: {self.msg}",)
 
 
 @dataclass
@@ -161,6 +182,9 @@ class Track:
     start_beat: float
     transpose: int = 0
     events: list = field(default_factory=list)   # absolute times, sorted by start_beat
+    # scoped effects (`pattern ... with`, then `play ... with`), run on this
+    # track's stem after the instrument's own effects; [] = none
+    effects: list = field(default_factory=list)  # [(name, [float])] in order
 
 
 @dataclass
@@ -183,13 +207,37 @@ class TimeSig:
     den: int
 
 
+class NoteEventsView(dict):
+    """Legacy note_events: {pattern_name: events} (first player's view), and
+    view[(instrument, pattern)] for the events as that instrument plays them
+    (its own waveform/envelope, ARCH-005). Iteration, len and the bare-name
+    keys are unchanged; the per-player lists live in `by_play`."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.by_play: Dict[Tuple[str, str], List["NoteEvent"]] = {}
+
+    def __getitem__(self, key):
+        if isinstance(key, tuple):
+            return self.by_play[key]
+        return super().__getitem__(key)
+
+    def __contains__(self, key):
+        if isinstance(key, tuple):
+            return key in self.by_play
+        return super().__contains__(key)
+
+    def get(self, key, default=None):
+        return self[key] if key in self else default
+
+
 @dataclass
 class SemanticResult:
     tempo_bpm: float
     instruments: Dict[str, str]
     note_events: Dict[str, List[NoteEvent]]
     plays: List[Tuple[str, str]]
-    effects: List[Tuple[str, List[float]]] = None
+    effects: Optional[List[Tuple[str, List[float]]]] = None
     dce_eliminated: int = 0
     # v2 fields. None means "derive from the legacy fields" in __post_init__,
     # so a hand-built legacy SemanticResult still has a full v2 view.
@@ -205,6 +253,7 @@ class SemanticResult:
     master: Optional["mixing.Master"] = None # master stage, or None: peak normalize to 0.95
     buses: Optional[list] = None             # [mixing.Bus] send buses, in declaration order
     master_volume: Optional[list] = None     # master volume automation segments, or None
+    bandlimit: bool = False                  # polyBLEP oscillators (tune.py --bandlimit)
 
     def __post_init__(self):
         if self.feature_lines is None:
@@ -323,6 +372,7 @@ def bar_to_beat(result: SemanticResult, bar: float) -> float:
     through result.time_sigs. Bar length in beats is num*4/den."""
     if bar < 1:
         raise ValueError(f"bar numbers are 1-based, got {bar!r}")
+    assert result.time_sigs is not None  # filled by __post_init__
     ts = result.time_sigs[0]
     for cand in result.time_sigs[1:]:
         if cand.bar <= bar:
@@ -435,16 +485,22 @@ class _TEv:
     strum_i: Optional[int] = None
     strum_sec: float = 0.0
     line: int = 0
-    vib: Optional[Tuple[float, float, float]] = None   # per-note vibrato (overrides the instrument's)
+    # per-note vibrato (overrides the instrument's); () = `vib 0 0`: none on this note
+    vib: Optional[Union[Tuple[float, float, float], Tuple[()]]] = None
     bend: Optional[Tuple[Tuple[float, float], ...]] = None
 
 
 @dataclass
 class _Template:
     events: list
-    length: object                           # cursor end (trailing rests count)
+    length: Union[Fraction, float]           # cursor end (trailing rests count)
     pitched_line: int = 0                    # first note/chord/slide/strum line, 0 = none
     hit_line: int = 0                        # first hit line, 0 = none
+    # `use` of a pattern with `with` effects (exact templates only): its
+    # notes go to a part of their own, [(pattern, effect chain, events)],
+    # one part per (pattern, chain) in first-use order; each part becomes
+    # a track of its own after all the play tracks (ARCH-015a)
+    parts: list = field(default_factory=list)
 
 
 class _FlatState:
@@ -463,15 +519,28 @@ class _FlatState:
         self.pitched_line = 0
         self.hit_line = 0
         self.steps = 0                       # repeat iterations, for the unroll limit
+        # scoped `use` parts: (pattern, chain) -> events; chain is the used
+        # pattern's `with` effects, then those of every enclosing used one
+        self.parts: Dict[Tuple[str, tuple], List[_TEv]] = {}
+        self.chain: tuple = ()
+        self.moved = 0                       # events in parts, for the unroll limit
 
 
 def _is_pow2(n: int) -> bool:
     return n >= 1 and (n & (n - 1)) == 0
 
 
+def _did_you_mean(name, candidates) -> str:
+    """"; did you mean 'x'?" naming the closest candidate, or "" when none is close."""
+    close = difflib.get_close_matches(str(name), sorted(candidates), n=1)
+    return f"; did you mean {close[0]!r}?" if close else ""
+
+
 class Analyzer:
-    def __init__(self, program: Program):
+    def __init__(self, program: Program, template_names=()):
         self.program = program
+        # parameterized pattern names (expand drops unused templates)
+        self.template_names = frozenset(template_names)
         self.let_vars: Dict[str, float] = {}
         self.let_q: Dict[str, Fraction] = {}           # exact twins of let_vars
         self.instruments: Dict[str, str] = {}
@@ -485,7 +554,8 @@ class Analyzer:
         self.tempo_ramps: List[tuple] = []
         self.time_stmts: List[TimeSigStmt] = []
         self.top_plays: List[PlayStmt] = []
-        self.track_effects: List[EffectStmt] = []
+        self.track_effects: List[Tuple[EffectStmt, List[float]]] = []
+        self.pattern_fx: Dict[str, List[Tuple[str, List[float]]]] = {}   # `pattern ... with`
         self.tempo_bpm: Optional[float] = None
         self.effects: List[Tuple[str, List[float]]] = []
         self.dce_eliminated = 0
@@ -545,7 +615,8 @@ class Analyzer:
         for stmt in self.humanize_stmts:
             key = stmt.target
             if key is not None and key not in self.info:
-                raise SemanticError(f"humanize targets undeclared instrument {key!r}", stmt.line)
+                raise SemanticError(f"humanize targets undeclared instrument {key!r}"
+                                   f"{_did_you_mean(key, self.info)}", stmt.line)
             if key in self.humanize:
                 where = f"instrument {key!r}" if key else "the whole song"
                 raise SemanticError(f"humanize given more than once for {where}", stmt.line)
@@ -591,14 +662,15 @@ class Analyzer:
 
     def _mix_target(self, stmt, what):
         if stmt.target is not None and stmt.target not in self.info:
-            raise SemanticError(f"{what} targets undeclared instrument {stmt.target!r}",
-                                stmt.line)
+            raise SemanticError(f"{what} targets undeclared instrument {stmt.target!r}"
+                                f"{_did_you_mean(stmt.target, self.info)}", stmt.line)
         return stmt.target
 
     def _eq_band(self, stmt):
         if stmt.band not in mixing.EQ_BANDS:
             raise SemanticError(f"unknown eq band {stmt.band!r} "
-                                f"(expected one of {sorted(mixing.EQ_BANDS)})", stmt.line)
+                                f"(expected one of {sorted(mixing.EQ_BANDS)})"
+                                f"{_did_you_mean(stmt.band, mixing.EQ_BANDS)}", stmt.line)
         freq = float(self._eval(stmt.freq))
         if not 10.0 <= freq <= 20000.0:
             raise SemanticError("eq frequency must be between 10 and 20000 Hz", stmt.line)
@@ -669,9 +741,10 @@ class Analyzer:
                 self._feature("compress", stmt.line)
             elif isinstance(stmt, DuckStmt):
                 target = self._mix_target(stmt, "duck")
+                assert target is not None  # the parser requires 'on <instrument>' for duck
                 if stmt.key not in self.info:
-                    raise SemanticError(f"duck keys from undeclared instrument {stmt.key!r}",
-                                        stmt.line)
+                    raise SemanticError(f"duck keys from undeclared instrument {stmt.key!r}"
+                                        f"{_did_you_mean(stmt.key, self.info)}", stmt.line)
                 if stmt.key == target:
                     raise SemanticError("an instrument cannot duck from itself", stmt.line)
                 if stmt.pieces:
@@ -680,7 +753,8 @@ class Analyzer:
                                             stmt.line)
                     for piece in stmt.pieces:
                         if piece not in KIT_GM_NOTES:
-                            raise SemanticError(f"unknown kit piece {piece!r} in duck", stmt.line)
+                            raise SemanticError(f"unknown kit piece {piece!r} in duck"
+                                                f"{_did_you_mean(piece, KIT_GM_NOTES)}", stmt.line)
                 if self.info[target].duck is not None:
                     raise SemanticError(f"duck given more than once for {target!r}", stmt.line)
                 defaults = mixing.Compressor(threshold_db=-24.0, ratio=10.0, attack_sec=0.001,
@@ -700,7 +774,8 @@ class Analyzer:
             preset = master_stmt.preset or "default"
             if preset not in mixing.MASTER_PRESETS:
                 raise SemanticError(f"unknown master preset {preset!r} "
-                                    f"(expected one of {sorted(mixing.MASTER_PRESETS)})",
+                                    f"(expected one of {sorted(mixing.MASTER_PRESETS)})"
+                                    f"{_did_you_mean(preset, mixing.MASTER_PRESETS)}",
                                     master_stmt.line)
         m = mixing.master_preset(preset)
         m.eq = m.eq + master_eq
@@ -741,10 +816,11 @@ class Analyzer:
                 raise SemanticError(f"bus {name!r} has the name of an instrument", bus.line)
         for stmt in self.send_stmts:
             if stmt.source not in self.info:
-                raise SemanticError(f"send from undeclared instrument {stmt.source!r}",
-                                    stmt.line)
+                raise SemanticError(f"send from undeclared instrument {stmt.source!r}"
+                                    f"{_did_you_mean(stmt.source, self.info)}", stmt.line)
             if stmt.bus not in index:
-                raise SemanticError(f"send to undeclared bus {stmt.bus!r}", stmt.line)
+                raise SemanticError(f"send to undeclared bus {stmt.bus!r}"
+                                    f"{_did_you_mean(stmt.bus, index)}", stmt.line)
             level = 0.0 if stmt.level is None else float(self._eval(stmt.level))
             if not -60.0 <= level <= 12.0:
                 raise SemanticError("send level must be between -60 and 12 dB", stmt.line)
@@ -827,8 +903,8 @@ class Analyzer:
             target = stmt.target
             if target is not None and target not in self.info:
                 what = "fade" if isinstance(stmt, FadeStmt) else "automate"
-                raise SemanticError(f"{what} targets undeclared instrument {target!r}",
-                                    stmt.line)
+                raise SemanticError(f"{what} targets undeclared instrument {target!r}"
+                                    f"{_did_you_mean(target, self.info)}", stmt.line)
             if isinstance(stmt, FadeStmt):
                 points = self._fade_points(stmt, tempo_map, total_beats)
             else:
@@ -877,7 +953,8 @@ class Analyzer:
                 raise SemanticError("number is too large", node.line)
         if isinstance(node, Ident):
             if node.name not in self.let_vars:
-                raise SemanticError(f"undefined variable {node.name!r}", node.line)
+                raise SemanticError(f"undefined variable {node.name!r}"
+                                    f"{_did_you_mean(node.name, self.let_vars)}", node.line)
             return self.let_vars[node.name]
         if isinstance(node, UnaryOp):
             val = self._eval(node.operand)
@@ -914,7 +991,8 @@ class Analyzer:
             return Fraction(v) if isinstance(v, int) else Fraction(repr(v))
         if isinstance(node, Ident):
             if node.name not in self.let_q:
-                raise SemanticError(f"undefined variable {node.name!r}", node.line)
+                raise SemanticError(f"undefined variable {node.name!r}"
+                                    f"{_did_you_mean(node.name, self.let_q)}", node.line)
             return self.let_q[node.name]
         if isinstance(node, UnaryOp):
             val = self._evalq(node.operand)
@@ -960,9 +1038,11 @@ class Analyzer:
 
     def _collect_instrument(self, stmt: InstrumentDecl):
         if stmt.waveform not in VALID_WAVEFORMS:
+            close = difflib.get_close_matches(stmt.waveform, sorted(VALID_WAVEFORMS), n=1)
+            hint = f"; did you mean {close[0]!r}?" if close else ""
             raise SemanticError(
                 f"unknown waveform {stmt.waveform!r} "
-                f"(expected one of {sorted(VALID_WAVEFORMS)})",
+                f"(expected one of {sorted(VALID_WAVEFORMS)}){hint}",
                 stmt.line,
             )
         if stmt.name in self.instruments:
@@ -978,6 +1058,8 @@ class Analyzer:
         if stmt.waveform == "kit" and stmt.attack is not None:
             raise SemanticError("a kit instrument has fixed drum voices; envelope is not allowed",
                                 stmt.line)
+        if stmt.waveform == "warmpad" and stmt.attack is None:
+            attack_sec, release_sec = WARMPAD_ENVELOPE
         info = InstrumentInfo(stmt.name, stmt.waveform, attack_sec, release_sec)
         if stmt.gain is not None:
             info.gain = self._eval(stmt.gain)
@@ -1009,9 +1091,11 @@ class Analyzer:
 
     def _effect_values(self, name, args, line):
         if name not in EFFECT_ARITY:
+            close = difflib.get_close_matches(name, sorted(EFFECT_ARITY), n=1)
+            hint = f"; did you mean {close[0]!r}?" if close else ""
             raise SemanticError(
                 f"unknown effect {name!r} "
-                f"(expected one of {sorted(EFFECT_ARITY)})", line,
+                f"(expected one of {sorted(EFFECT_ARITY)}){hint}", line,
             )
         expected = EFFECT_ARITY[name]
         if len(args) != expected:
@@ -1074,6 +1158,14 @@ class Analyzer:
         else:
             self.track_effects.append((stmt, values))
 
+    def _scoped_fx(self, stmts):
+        """Checked `with` effects of a play or pattern: [(name, [float])]."""
+        out = []
+        for stmt in stmts:
+            out.append((stmt.name, self._effect_values(stmt.name, stmt.args, stmt.line)))
+            self._feature("track_effects", stmt.line)
+        return out
+
     def _collect_decls(self):
         for stmt in self.program.statements:
             if isinstance(stmt, TempoStmt):
@@ -1094,6 +1186,13 @@ class Analyzer:
                 if stmt.name in self.patterns:
                     raise SemanticError(f"pattern {stmt.name!r} redeclared", stmt.line)
                 self.patterns[stmt.name] = stmt
+                if stmt.effects:
+                    try:
+                        self.pattern_fx[stmt.name] = self._scoped_fx(stmt.effects)
+                    except SemanticError as e:
+                        if stmt.call_line:
+                            e.note_call(stmt.name, stmt.call_line)
+                        raise
             elif isinstance(stmt, PlayStmt):
                 self.top_plays.append(stmt)
             elif isinstance(stmt, SectionDecl):
@@ -1291,7 +1390,8 @@ class Analyzer:
                 for name in stmt.names:
                     if name not in KIT_GM_NOTES:
                         raise SemanticError(f"unknown kit piece {name!r} (expected one of "
-                                            f"{', '.join(sorted(KIT_GM_NOTES))})", stmt.line)
+                                            f"{', '.join(sorted(KIT_GM_NOTES))})"
+                                            f"{_did_you_mean(name, KIT_GM_NOTES)}", stmt.line)
                 dur = self._dur(stmt.duration, st, scale, "hit", stmt.line)
                 vel = self._cap_velocity(self._resolve_velocity(stmt.velocity, stmt.line) * vel_mul, stmt.line)
                 st.hit_line = st.hit_line or stmt.line
@@ -1304,7 +1404,7 @@ class Analyzer:
                     raise SemanticError("repeat count must be a non-negative integer", stmt.line)
                 for _ in range(int(count)):
                     st.steps += 1
-                    _check_unrolled(st.steps + len(st.events), stmt.line)
+                    _check_unrolled(st.steps + st.moved + len(st.events), stmt.line)
                     self._flatten(stmt.body, st, scale, transpose, vel_mul)
             elif isinstance(stmt, TupletStmt):
                 n = self._eval_int(stmt.n, "tuplet note count", stmt.line, 1)
@@ -1315,11 +1415,12 @@ class Analyzer:
                 self._flatten(stmt.body, st, inner, transpose, vel_mul)
             elif isinstance(stmt, UseStmt):
                 if stmt.pattern not in self.patterns:
-                    raise SemanticError(f"use references undeclared pattern {stmt.pattern!r}",
-                                        stmt.line)
+                    raise SemanticError(f"use references undeclared pattern {stmt.pattern!r}"
+                                        f"{self._pattern_hint(stmt.pattern)}", stmt.line)
                 if stmt.pattern in st.stack:
                     chain = st.stack[st.stack.index(stmt.pattern):] + [stmt.pattern]
                     raise SemanticError("pattern cycle: " + " -> ".join(chain), stmt.line)
+                fx = self.pattern_fx.get(stmt.pattern)
                 tr = transpose
                 if stmt.transpose is not None:
                     tr += self._eval_int(stmt.transpose, "use transpose", stmt.line)
@@ -1331,11 +1432,56 @@ class Analyzer:
                 if st.exact:
                     self._feature("use", stmt.line)
                 st.stack.append(stmt.pattern)
-                self._flatten(self.patterns[stmt.pattern].body, st, scale, tr, vm)
+                if fx:
+                    self._flatten_part(stmt, fx, st, scale, tr, vm)
+                else:
+                    self._flatten_pattern(stmt.pattern, st, scale, tr, vm)
                 st.stack.pop()
-                _check_unrolled(st.steps + len(st.events), stmt.line)
+                _check_unrolled(st.steps + st.moved + len(st.events), stmt.line)
             else:
                 raise SemanticError(f"unexpected pattern-body node {type(stmt).__name__}")
+
+    def _flatten_pattern(self, name: str, st: _FlatState, scale, transpose: int,
+                         vel_mul: float):
+        """Flatten pattern `name`'s body; an error inside a template instance
+        also names the call that made it (the template line alone does not
+        say which arguments failed)."""
+        pat = self.patterns[name]
+        if not pat.call_line:
+            self._flatten(pat.body, st, scale, transpose, vel_mul)
+            return
+        try:
+            self._flatten(pat.body, st, scale, transpose, vel_mul)
+        except SemanticError as e:
+            e.note_call(name, pat.call_line)
+            raise
+
+    def _flatten_part(self, stmt: UseStmt, fx, st: _FlatState, scale, transpose, vel_mul):
+        """`use` of a pattern with `with` effects: its notes keep their place
+        in time but go to a part of their own (one track each, after the
+        play tracks), whose chain is the pattern's effects, then those of
+        every enclosing used pattern. A tie cannot cross the part boundary,
+        since the two notes would sound on different tracks. The legacy
+        float view (note_events) keeps every note in the pattern's list."""
+        if st.pending:
+            names = ", ".join(midi_to_pitch_name(m) for m in st.pending)
+            raise SemanticError(f"tied {names} cannot continue into pattern {stmt.pattern!r}: "
+                                "its `with` effects give its notes a track of their own",
+                                stmt.line)
+        saved_events, saved_chain = st.events, st.chain
+        if st.exact:
+            st.chain = tuple((n, tuple(v)) for n, v in fx) + saved_chain
+            st.events = st.parts.setdefault((stmt.pattern, st.chain), [])
+        n0 = len(st.events)
+        self._flatten_pattern(stmt.pattern, st, scale, transpose, vel_mul)
+        if st.pending:
+            names = ", ".join(midi_to_pitch_name(m) for m in st.pending)
+            raise SemanticError(f"tie dangles at the end of pattern {stmt.pattern!r}: "
+                                f"tied {names} cannot continue out of it, since its `with` "
+                                "effects give its notes a track of their own", st.pending_line)
+        if st.exact:
+            st.moved += len(st.events) - n0
+            st.events, st.chain = saved_events, saved_chain
 
     def _template(self, name: str, exact: bool) -> _Template:
         """Flatten pattern `name` once (cached): exact Fraction positions for
@@ -1343,18 +1489,25 @@ class Analyzer:
         cache = self._tpl_exact if exact else self._tpl_float
         if name not in cache:
             st = _FlatState(exact, name)
-            self._flatten(self.patterns[name].body, st, Fraction(1) if exact else 1.0, 0, 1.0)
+            self._flatten_pattern(name, st, Fraction(1) if exact else 1.0, 0, 1.0)
             if st.pending:
                 raise SemanticError(f"tie dangles at the end of pattern {name!r}", st.pending_line)
-            cache[name] = _Template(st.events, st.t, st.pitched_line, st.hit_line)
+            parts = [(pat, [(n, list(v)) for n, v in chain], evs)
+                     for (pat, chain), evs in st.parts.items()]
+            cache[name] = _Template(st.events, st.t, st.pitched_line, st.hit_line, parts)
         return cache[name]
 
-    def _legacy_events(self, name: str, instrument: str) -> List[NoteEvent]:
-        """note_events view: beat-0 float flatten with the first player's
-        waveform/envelope, v2 fields unset; counts DCE (legacy meaning)."""
+    def _legacy_events(self, name: str, instrument: str,
+                       count_dce: bool = True) -> List[NoteEvent]:
+        """note_events view of pattern `name` as `instrument` plays it:
+        beat-0 float flatten with that player's waveform/envelope, v2 fields
+        unset. Counts DCE (legacy meaning: once per pattern) if count_dce.
+        The template cache is instrument-free, so keying it by pattern
+        name alone is correct (ARCH-005)."""
         tpl = self._template(name, exact=False)
         info = self.info[instrument]
         waveform, attack_sec, release_sec = info.waveform, info.attack_sec, info.release_sec
+        assert self.tempo_bpm is not None  # set by _collect_decls before any flatten
         delay_scale = self.tempo_bpm / 60.0
         events = []
         for te in tpl.events:
@@ -1362,7 +1515,8 @@ class Analyzer:
                 events.append(NoteEvent(None, te.pos, te.dur, waveform))
                 continue
             if not te.vel > 0:
-                self.dce_eliminated += 1
+                if count_dce:
+                    self.dce_eliminated += 1
                 continue
             start = te.pos
             if te.strum_i is not None:
@@ -1370,6 +1524,7 @@ class Analyzer:
             if te.drum is not None:
                 events.append(NoteEvent(None, start, te.dur, waveform, te.vel, drum=te.drum))
                 continue
+            assert te.midi is not None  # rests and hits took the branches above
             slide_from = midi_to_freq(te.slide_from) if te.slide_from is not None else None
             events.append(NoteEvent(midi_to_freq(te.midi), start, te.dur, waveform, te.vel,
                                     slide_from_freq=slide_from,
@@ -1440,14 +1595,20 @@ class Analyzer:
         else:
             self._sigs.append([beat, last[1] + int(bars), num, den])
 
+    def _pattern_hint(self, name) -> str:
+        """Did-you-mean hint over declared pattern names (not template instances)."""
+        names = {n for n in self.patterns if "(" not in n} | self.template_names
+        return _did_you_mean(name, names)
+
     def _play_entry(self, play: PlayStmt, base=None, song_transpose=0):
         """Validate one play and turn it into a schedule entry
         [instrument, pattern, start, transpose, vel_mul, repeat, line]."""
         if play.instrument not in self.instruments:
-            raise SemanticError(f"play references undeclared instrument {play.instrument!r}",
-                                play.line)
+            raise SemanticError(f"play references undeclared instrument {play.instrument!r}"
+                                f"{_did_you_mean(play.instrument, self.instruments)}", play.line)
         if play.pattern not in self.patterns:
-            raise SemanticError(f"play references undeclared pattern {play.pattern!r}", play.line)
+            raise SemanticError(f"play references undeclared pattern {play.pattern!r}"
+                                f"{self._pattern_hint(play.pattern)}", play.line)
         info = self.info[play.instrument]
         start = Fraction(0) if base is None else base
         if play.at is not None:
@@ -1469,7 +1630,8 @@ class Analyzer:
         vel_mul = 1.0
         if play.vel is not None:
             vel_mul = self._resolve_velocity(play.vel, play.line)
-        return [play.instrument, play.pattern, start, transpose, vel_mul, repeat, play.line]
+        fx = self.pattern_fx.get(play.pattern, []) + self._scoped_fx(play.effects)
+        return [play.instrument, play.pattern, start, transpose, vel_mul, repeat, play.line, fx]
 
     def _section_len(self, sec: SectionDecl, start, entries) -> Fraction:
         bar_len = self._bar_len(self._sig_at_beat(start))
@@ -1490,6 +1652,7 @@ class Analyzer:
         song_items = self.song.items if self.song is not None else []
         song_has_time = any(isinstance(i, TimeSigStmt) for i in song_items)
         if song_has_time and any(s.at is not None for s in self.time_stmts):
+            assert self.song is not None  # song_has_time: song_items came from the song
             raise SemanticError("use either `time ... at` or `time` inside song, not both",
                                 self.song.line)
         for stmt in self.time_stmts:              # plain: beat 0, last wins
@@ -1505,8 +1668,8 @@ class Analyzer:
         for item in song_items:
             if isinstance(item, SongSection):
                 if item.name not in self.sections:
-                    raise SemanticError(f"song references undeclared section {item.name!r}",
-                                        item.line)
+                    raise SemanticError(f"song references undeclared section {item.name!r}"
+                                        f"{_did_you_mean(item.name, self.sections)}", item.line)
                 sec = self.sections[item.name]
                 transpose = 0
                 if item.transpose is not None:
@@ -1533,10 +1696,12 @@ class Analyzer:
             for p in sec.plays:
                 if p.instrument not in self.instruments:
                     raise SemanticError(
-                        f"play references undeclared instrument {p.instrument!r}", p.line)
+                        f"play references undeclared instrument {p.instrument!r}"
+                        f"{_did_you_mean(p.instrument, self.instruments)}", p.line)
                 if p.pattern not in self.patterns:
-                    raise SemanticError(f"play references undeclared pattern {p.pattern!r}",
-                                        p.line)
+                    raise SemanticError(f"play references undeclared pattern {p.pattern!r}"
+                                        f"{self._pattern_hint(p.pattern)}", p.line)
+                self._scoped_fx(p.effects)
         top_entries = [self._play_entry(p) for p in self.top_plays]
         return top_entries + song_entries, song_tempos, cursor
 
@@ -1578,6 +1743,7 @@ class Analyzer:
         if stmt.until is not None:
             b1 = self._pos_q(stmt.until, stmt.line)
         else:
+            assert stmt.over is not None  # the parser requires `over` or `from ... to`
             unit, expr = stmt.over
             n = self._evalq(expr)
             if n <= 0:
@@ -1692,10 +1858,17 @@ class Analyzer:
 
     # -- pass 4: instantiate one track per schedule entry --
 
-    def _instantiate(self, index, entry, tempo_map) -> Tuple[Track, Fraction]:
-        instrument, pattern, start, transpose, vel_mul, repeat, line = entry
+    def _instantiate(self, index, entry, tempo_map, part=None) -> Tuple[Track, Fraction]:
+        """One track of a schedule entry: the played pattern's own events,
+        or (with `part`) one scoped `use` part of it, whose chain runs
+        before the play's pattern and play effects."""
+        instrument, pattern, start, transpose, vel_mul, repeat, line, fx = entry
         info = self.info[instrument]
         tpl = self._template(pattern, exact=True)
+        tpl_events = tpl.events
+        if part is not None:
+            pattern, chain, tpl_events = part
+            fx = chain + list(fx)
         if info.is_drums and tpl.pitched_line:
             raise SemanticError(f"kit instrument {instrument!r} can only play hit patterns "
                                 f"(pattern {pattern!r} has pitched notes)", tpl.pitched_line)
@@ -1703,13 +1876,13 @@ class Analyzer:
             raise SemanticError(f"hit needs a kit instrument; {instrument!r} is "
                                 f"{info.waveform!r} (play at line {line})", tpl.hit_line)
         waveform, attack_sec, release_sec = info.waveform, info.attack_sec, info.release_sec
-        _check_unrolled(repeat * max(1, len(tpl.events)), line)
+        _check_unrolled(repeat * max(1, len(tpl_events)), line)
         end = start + repeat * tpl.length
         _check_song_length(tempo_map, end, line)
         events = []
         for rep in range(repeat):
             base = start + rep * tpl.length
-            for te in tpl.events:
+            for te in tpl_events:
                 pos = float(base + te.pos)
                 dur = float(te.dur)
                 if te.midi is None and te.drum is None:
@@ -1757,7 +1930,7 @@ class Analyzer:
         _finish_track_events(events, instrument, index, tempo_map)
         if info.is_drums:
             self._feature("kit", self.inst_lines[instrument])
-        return Track(index, instrument, pattern, float(start), transpose, events), end
+        return Track(index, instrument, pattern, float(start), transpose, events, list(fx)), end
 
     def analyze(self) -> SemanticResult:
         self._collect_decls()
@@ -1765,14 +1938,20 @@ class Analyzer:
         tempo_map = self._tempo_map(song_tempos)
         self.tempo_bpm = tempo_map[0].bpm
 
-        # legacy view: note_events per pattern (first player's waveform,
-        # ARCH-005) and plays, one entry per scheduled play
-        note_events: Dict[str, List[NoteEvent]] = {}
+        # legacy view: note_events per (instrument, pattern) pair, each with
+        # that player's own waveform/envelope (ARCH-005); the bare pattern
+        # name keeps the first player's view. plays: one entry per play
+        note_events = NoteEventsView()
         plays: List[Tuple[str, str]] = []
         for instrument, pattern, *_ in schedule:
             plays.append((instrument, pattern))
-            if pattern not in note_events:
-                note_events[pattern] = self._legacy_events(pattern, instrument)
+            key = (instrument, pattern)
+            if key not in note_events.by_play:
+                first = pattern not in note_events
+                events = self._legacy_events(pattern, instrument, count_dce=first)
+                note_events.by_play[key] = events
+                if first:
+                    note_events[pattern] = events
 
         tracks: List[Track] = []
         total = song_end
@@ -1781,6 +1960,13 @@ class Analyzer:
             track, end = self._instantiate(index, entry, tempo_map)
             tracks.append(track)
             total = max(total, end)
+        # scoped `use` parts come after every play track, so the play tracks
+        # keep their indices (humanize seeds) whether or not parts exist
+        for entry in schedule:
+            for part in self._template(entry[1], exact=True).parts:
+                track, end = self._instantiate(len(tracks), entry, tempo_map, part)
+                tracks.append(track)
+                total = max(total, end)
         total_beats = max([float(total)]
                           + [ev.start_beat + ev.duration_beats for t in tracks for ev in t.events])
         self._resolve_automation(tempo_map, total_beats)
@@ -1879,6 +2065,11 @@ def _humanize(events, hum, track, tempo_map):
 
 def analyze(program: Program) -> SemanticResult:
     try:
-        return Analyzer(program).analyze()
+        # compile-time patterns, conditionals and loops become plain AST first
+        templates = [s.name for s in program.statements
+                     if isinstance(s, PatternDecl) and s.params]
+        return Analyzer(expand(program), templates).analyze()
+    except ExpandError as e:
+        raise SemanticError(e.msg, e.line) from None
     except RecursionError:
         raise SemanticError("expression or pattern nested too deeply") from None

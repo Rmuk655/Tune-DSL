@@ -361,3 +361,21 @@ def test_lead_band_tolerance_prefers_the_lower_corner(monkeypatch):
     assert [(r.onset, r.midi) for r in tp._lead_band(y, SR, bass)] == base
     monkeypatch.setattr(tp, "MONO_LEAD_TOL", 0.2)
     assert [(r.onset, r.midi) for r in tp._lead_band(y, SR, bass)] != base
+
+
+def test_mono_merge_joins_a_late_split_with_no_level_rise():
+    # a held A4 split 0.5 s in (past MONO_MERGE_MAX): with no rise in level
+    # at the split it is one held note; with the level jumping up there it
+    # is a re-played note and stays two
+    sr = 8000
+    t = np.arange(sr) / sr
+    tone = np.sin(2 * np.pi * 440 * t)
+    lead = 1024 / 44100
+
+    def run(y):
+        notes = [tp.RawNote(0.0, 0.5, 69, 0.8), tp.RawNote(0.5 + lead, 1.0, 69, 0.8)]
+        return tp._merge_mono_splits(y, sr, notes)
+
+    held = run(0.5 * tone)
+    assert len(held) == 1 and held[0].offset == 1.0
+    assert len(run(np.where(t < 0.5, 0.2, 0.8) * tone)) == 2

@@ -1,5 +1,6 @@
 import os
 import sys
+from typing import cast
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
@@ -110,7 +111,8 @@ def _mir_eval_f1(ref, est):
     ri, rp = arrays(ref)
     ei, ep = arrays(est)
     return mir_eval.transcription.precision_recall_f1_overlap(
-        ri, rp, ei, ep, onset_tolerance=0.05, offset_ratio=None)[:3]
+        # offset_ratio=None (ignore offsets) is documented, but typed float in mir_eval
+        ri, rp, ei, ep, onset_tolerance=0.05, offset_ratio=cast(float, None))[:3]
 
 
 def test_matches_mir_eval_on_random_cases():

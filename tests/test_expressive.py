@@ -17,6 +17,7 @@ import wave
 import numpy as np
 import pytest
 
+from ast_nodes import HumanizeStmt
 from parser import parse, ParseError
 from semantic import analyze, SemanticError, humanize_unit, is_rest, pitch_offset_semis
 from codegen import generate_cpp
@@ -59,6 +60,7 @@ def test_humanize_statement_parses():
     prog = parse("humanize timing 8 ms velocity 0.08 seed 3\nhumanize timing 0.01 on a\n"
                  "instrument a = sine\n")
     h1, h2 = prog.statements[:2]
+    assert isinstance(h1, HumanizeStmt) and isinstance(h2, HumanizeStmt)
     assert h1.timing_ms and h1.target is None and h2.target == "a" and not h2.timing_ms
 
 
@@ -114,7 +116,9 @@ def test_declaration_errors(src, msg, line):
 def test_features_and_lines():
     r = an("instrument a = sine vibrato 5 0.2\nhumanize timing 4 ms\n"
            "pattern m { note C4 : 1  note D4 : 1 bend 1 }\nplay a m\n")
+    assert r.features is not None
     assert {"vibrato", "bend", "humanize"} <= r.features
+    assert r.feature_lines is not None
     assert r.feature_lines["vibrato"] == 1 and r.feature_lines["humanize"] == 2
     assert r.feature_lines["bend"] == 3
 
@@ -217,6 +221,7 @@ def test_humanize_deterministic_and_seeded():
 def test_humanize_bounds_and_order():
     r = an(HUM_SRC.format(seed=9))
     beat_sec = 60.0 / 100
+    assert r.tracks is not None and PLAIN.tracks is not None
     for t, t0 in zip(r.tracks, PLAIN.tracks):
         new = [e for e in t.events if not is_rest(e)]
         old = sorted((e for e in t0.events if not is_rest(e)), key=lambda e: e.start_beat)
@@ -397,6 +402,8 @@ LEGACY = sorted(p for p in glob.glob(os.path.join(REPO, "examples", "**", "*.tun
 @pytest.mark.parametrize("path", LEGACY, ids=[os.path.relpath(p, REPO) for p in LEGACY])
 def test_legacy_examples_have_no_expressive_events(path):
     r = an(open(path).read())
+    assert r.features is not None
     assert not ({"vibrato", "bend", "humanize"} & r.features)
+    assert r.tracks is not None
     assert all(e.vibrato is None and e.bend is None for t in r.tracks for e in t.events)
     assert "static const int NUM_MODS = 0;" in generate_cpp(r)

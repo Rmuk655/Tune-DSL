@@ -1,0 +1,15 @@
+# Feature demo: effects scoped to one play or one pattern (`with`).
+tempo 110
+
+instrument lead = saw envelope 0.01 0.1
+instrument bass = triangle gain 0.8
+
+pattern riff { note C4 : 1/2  note E4 : 1/2  note G4 : 1/2  note E4 : 1/2 }
+pattern fill with delay 0.2 0.45 { note G4 : 1/2  note A4 : 1/2  rest : 1 }
+pattern roots { note C2 : 2  note A1 : 2  note F1 : 2  note G1 : 2 }
+
+play bass roots
+play lead riff
+play lead riff at 2 with lowpass 900
+play lead riff at 4 transpose 5 with reverb 1.2 0.35, distortion 2
+play lead fill at 6

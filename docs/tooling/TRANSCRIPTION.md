@@ -272,12 +272,12 @@ under "Ghost notes, bass in other, fast drums" below.
 | Song | synth basic-pitch | synth cqt | synth mono | sf2 basic-pitch | sf2 cqt |
 |---|---|---|---|---|---|
 | g1 | 1.000 (0.90) pass | 0.968 (0.90\*) pass | 0.984 | 0.806 (0.90) MISS | 0.725 (0.85) MISS |
-| g2 | 0.952 (0.90\*) pass | 0.800 (0.75\*) pass | 1.000 | 0.719 (0.80) MISS | 0.393 (0.65) MISS |
+| g2 | 0.952 (0.90\*) pass | 0.800 (0.75\*) pass | 1.000 | 0.943 (0.85†) pass (0.719 before 2026-12-14) | 0.393 (0.65) MISS |
 | g3 | 0.710 (0.70) pass | 0.755 (0.70\*) pass | 0.520 | 0.765 (0.70) pass | 0.706 (0.65\*) pass |
 | g4 | 0.739 (0.65\*) pass | 0.465 (0.40) pass | 0.275 | 0.670 (0.60) pass | 0.227 (0.40) MISS |
 | g5 | 1.000 (0.95\*) pass | 0.992 (0.90\*) pass | 1.000 | 0.913 (0.80\*) pass | 0.882 (0.80\*) pass |
-| g6 (6 tempos) | 0.94-0.98 | 0.61-0.66 | 0.95-1.00 | 0.84-0.88 | 0.15-0.17 |
-| g7 | 0.895 | 0.728 | 0.836 | 0.812 | 0.361 |
+| g6 (6 tempos) | 0.94-0.98 | 0.61-0.66 | 0.95-1.00 | 0.84-0.88, 0.96-0.98 since 2026-12-14 | 0.15-0.17 |
+| g7 | 0.895 | 0.728 | 0.836 | 0.812, 0.932 since 2026-12-14 | 0.361 |
 
 \* Gate raised on 2026-12-11. The spec's first gates were one number per
 song for both renderers (basic-pitch g1 0.90, g2 0.80, g3 0.70, g4 0.60,
@@ -287,13 +287,16 @@ gate beaten by more than 0.1 was raised to the measured F1 rounded down
 to 0.05, minus a 0.05 margin. Gates that were missed are kept as they
 are, not lowered.
 
+† Gate raised on 2026-12-15 from 0.80 to 0.85 by the same rule
+(0.943 rounds down to 0.90, minus the 0.05 margin).
+
 Gates missed, and why:
 
 | Gate | Measured | Reason |
 |---|---|---|
 | g1 sf2 basic-pitch, 0.90 | 0.806 | Soft, breathy attack of the SoundFont flute (program 74): onsets drift past the 50 ms window or split in two. Onset backtracking (below) and the steadier local beat period took it from 0.746. |
 | g1 sf2 cqt, 0.85 | 0.725 | Same soft attack, plus harmonic ghosts the filter keeps (49 notes found for 31, precision 0.59). |
-| g2 sf2 basic-pitch, 0.80 | 0.719 | The SoundFont clarinet (program 72) has strong odd harmonics that read as notes a twelfth up. The lead path (step 5) keeps them out of the melody (melody track 0.55 to 0.99, bass track 0.94), but they stay in the output as chord notes, so precision is still low. |
+| g2 sf2 basic-pitch, 0.80 | 0.719, now 0.943 (pass) | The SoundFont clarinet (program 72) has strong odd harmonics that read as notes a twelfth up. The lead path (step 5) keeps them out of the melody (melody track 0.55 to 0.99, bass track 0.94), but they stayed in the output as chord notes. Since 2026-12-14 the partial-only chord filter drops them (see "Partial-only chord parts" below); on 2026-12-15 the gate was raised to 0.85. |
 | g2 sf2 cqt, 0.65 | 0.393 | Same clarinet harmonics, which the numpy CQT cannot separate from the melody (melody track 0.0, precision 0.27). |
 | g4 sf2 cqt, 0.40 | 0.227 | Full mix with a soft-attack pad and strummed guitar: the numpy CQT misses most onsets (recall 0.17). |
 | g4 split melody, sf2 basic-pitch, 0.60 | 0.597 | The loud bass, pad and guitar pull the saw lead's basic-pitch onset and frame values under the decoder thresholds (18 of 34 lead notes found in the mix, 33 with the lead alone), and the guitar's upper partials fill the lead's register. The lead path raised it from 0.390, the melody salience model to 0.437, and the upper-band pass with the salience level and rank rules (step 5) to 0.597. Of the 14 lead notes still missed, 7 are not found even on the high-passed audio and 4 are found but lose the path to a guitar partial; a second, low-threshold decode of the full mix found more lead notes but added more false notes than it gained, and a lower frame threshold in the upper-band decode (0.2, 0.25) did the same. Stems: 0.411 (from 0.290). |
@@ -689,6 +692,81 @@ F1 0.8510 to 0.8568).
   0.5, tolerance 0.1) gave the same picks on the 40 calls on the
   default corners but lost on the -0.2 corners (mean lead F1 0.8966
   to 0.8909).
+- Lead-band f0 probes. The lead band reads each segment's f0 at
+  `MONO_LEAD_PROBES` (6) evenly spaced frames and drops the first, the
+  attack (`detect_mono(probes=...)`, `_segment_pitch(probes=...,
+  skip_first=...)`), instead of the median of 3 frames. Cause of the
+  g4 sf2 lead errors: the guitar strums (chords G3-F4) put partials
+  at C5-G5 as strong as the quiet sf2 lead, and the autocorrelation of
+  a lead note plus a near partial peaks between the two (F#5, G#5,
+  A#5 reads). With the guitar left out of the render, the 1.7 reading
+  scores lead F1 0.93 (0.45 in the full mix). Eval: g4 sf2 mono 0.381
+  to 0.429 (melody 0.444 to 0.611), g7 sf2 mono 0.833 to 0.872, g7
+  synth mono 0.836 to 0.848, g2 sf2 mono 0.909 to 0.917; no row lower.
+  Mean F1 over the 48 mono runs 0.8725 to 0.8747. The "other" stem
+  keeps 3 probes (`MONO_STEM_LEAD_PROBES`): 6 there moved g4 sf2 with
+  stems 0.348 to 0.275 (melody 0.455 to 0.194). The g4 gain is a corner
+  change (1.7 to 2.2: 1.7 now scores 0.66 against 1.0, was 0.91): on
+  the 40 recorded lead-band calls with the corners moved by -0.2 or
+  +0.2 g4 sf2 stays at 0.26-0.45, while the g7 gain (+0.07 lead F1)
+  holds on every grid. Tried and dropped on the same calls: 5 or 7
+  probes (no change); the most common semitone of 5 or 7 probes (+0.002
+  mean); 4 probes minus the first (g4 0.444); 8 minus the first (g4
+  0.423); a fixed `pitch_skip` on the lead band, 0.01-0.18 s (g7 +0.03
+  to +0.11 everywhere, but g4 sf2 flips between 0.35 and 0.61 from one
+  value to the next); re-pitching each lead note from a
+  background-removed CQT argmax (mean -0.2 to -0.44); re-pitching each
+  note to the strongest harmonic-sum FFT peak within 0.6-2 semitones of
+  its reading, on the band or the raw mix, with energy gates and a
+  0.1-0.3 s minimum length (g4 sf2 +0.03 to +0.11, but every g6 sf2
+  row -0.08 to -0.17: its sf2 G4 notes move to F#4); a tie rule that
+  lets the lower corner win only when its line is as smooth (g3 or g4
+  synth lose); taking, per onset, the pitch of the best-scoring corner
+  when its f0 is above that corner (g4 +0.056, g3 synth -0.056).
+- Tried and dropped: chord-partial notches in the lead band. Per lead
+  note, the 3 or 4 loudest CQT semitones between D3 and the band
+  corner (level at least 0.3 or 0.5 of the loudest) are taken as the
+  chord. Their partials (12, 19, 24, 28 and 31 semitones up) that lie
+  0.5-1.5 semitones from the reading (or also on it) are zeroed in the
+  note's spectrum (0.3 or 0.6 semitones wide). The f0 is then read
+  again and kept when within 2 semitones. On the 40 recorded lead-band
+  calls the gate fired on g4 sf2 only, and no other row moved. But the
+  change moves the corner choice: on the default corners g4 sf2 lead F1
+  went from 0.611 to 0.37-0.42 (mean -0.007 to -0.009). On the corners
+  moved by -0.2 it went from 0.263 to 0.289. On the corners moved by
+  +0.2 it went to 0.289, or to 0.459 at one setting only. The gain does
+  not hold across the corner shifts.
+- Tried and dropped: the same chord-partial test applied after the
+  corner choice, so the choice cannot move. A chosen lead note within 1
+  semitone of a chord partial (3 or 4 chord tones) moves to the louder
+  CQT neighbour (+/-1 semitone, not itself a partial) when that
+  neighbour is at least 1.0 or 1.5 times as loud. The gate fired on 37
+  to 41 g4 sf2 notes, and 1 to 6 moved. On the default corners g4 sf2
+  stayed at 0.429 (melody 0.611). On the corners moved by -0.2 or +0.2
+  it fell from 0.338 to 0.327 (melody 0.324 to 0.267): the louder
+  neighbour is often a chord partial that the partial list misses.
+- Tried and dropped: other Demucs models for the stems path (mono, 48
+  rows, baseline mean 0.8747, g4 sf2 mono+stems 0.348, melody 0.455,
+  bass 0.676).
+  - `htdemucs_6s` on g4 sf2: the bass stem is much cleaner (bass F1
+    0.909), but the lead is split over other, guitar and piano. Note F1
+    was 0.325 from other alone and 0.337 with guitar and piano added
+    back (melody 0.256-0.333). The guitar or piano stem alone as the
+    lead stem gives 0.256 or 0.294.
+  - `htdemucs` with `--shifts 5 --overlap 0.5` on g4 sf2: 0.377.
+  - `htdemucs_ft` for all stems: g4 sf2 0.355 in the full run (0.424 on
+    a single-file run), mean 0.8742. g1 sf2 falls from 0.712 to 0.568,
+    g3 synth from 0.613 to 0.553 and g7 sf2 from 0.793 to 0.751. Adding
+    `--shifts 3` changes nothing on g4.
+  - `htdemucs_ft` bass with the `htdemucs` other stem: mean 0.8785 and
+    g4 sf2 0.424 (melody 0.583, bass 0.914). But g3 synth falls from
+    0.613 to 0.545: the ft bass stem misreads its bass (0.857 to 0.579).
+  - `htdemucs` bass with the `htdemucs_ft` other stem: mean 0.8715.
+  - The two bass stems averaged, with the `htdemucs` other stem: mean
+    0.8786, 0.8795 and 0.8797 at an ft weight of 0.35, 0.5 and 0.65.
+    g4 sf2 rises to 0.394-0.424 and g2 synth to 0.926-0.943. But g3 sf2
+    falls from 0.599 to 0.585 at every weight (bass 1.0 to 0.938).
+    It also needs two Demucs runs per file.
 
 
 | Run | Before | After |
@@ -697,12 +775,12 @@ F1 0.8510 to 0.8568).
 | mean melody / bass F1 | 0.839 / 0.912 | 0.924 / 0.970 |
 | g4 synth mono, stems | 0.000 | 0.504 |
 | g4 synth mono (mix) | 0.113 | 0.502 |
-| g4 sf2 mono (mix), note / bass F1 | 0.262 / 0.714 | 0.381 / 0.914 |
+| g4 sf2 mono (mix), note / bass F1 | 0.262 / 0.714 | 0.429 / 0.914 |
 | g6 synth mono, 6 tempos | 0.87-0.96 | 0.95-1.00 |
 | g6 sf2 mono at 60 / 85 bpm | 0.811 / 0.826 | 0.899 / 0.899 |
-| g7 sf2 mono | 0.791 | 0.833 |
+| g7 sf2 mono | 0.791 | 0.872 |
 | g7 synth mono, stems | 0.893 | 0.905 |
-| g7 synth mono | 0.863 | 0.836 |
+| g7 synth mono | 0.863 | 0.848 |
 | g4 drum F1, sf2 / synth | 0.741 / 0.739 | 0.741 / 0.739 |
 | g2 / g3 synth mono (mix, no stems) | 0.917 / 0.513 | 1.000 / 0.544 |
 
@@ -827,6 +905,164 @@ Drum-hit F1 (onset within 50 ms, same class):
 Tempo with stems matched the mix run on every song (g6 at 60 included);
 the drum stem's onsets
 matter more on real recordings (below).
+
+#### Partial-only chord parts, before and after
+
+Measured 2026-12-14 on cached renders and stems, 96 rows (basic-pitch and
+mono, mix and stems, both renderers). A lever stays only if its method's
+mean rises and no row falls by more than 0.01 F1 (the runs are
+deterministic on cached audio, so 0.01 is about one note in a 100-note
+song).
+
+Baseline before this round (basic-pitch, F1 mix / stems):
+
+| Song | synth | sf2 |
+|---|---|---|
+| g1 | 1.000 / 1.000 | 0.896 / 0.923 |
+| g2 | 0.952 / 0.971 | 0.719 / 0.741 |
+| g3 | 0.754 / 0.733 | 0.779 / 0.749 |
+| g4 | 0.771 / 0.751 | 0.668 / 0.653 |
+| g5 | 1.000 / 1.000 | 0.961 / 0.938 |
+| g7 | 0.895 / 0.887 | 0.814 / 0.805 |
+| g6 @ 60/85/106/128/150/174 mix | 0.941/0.947/0.976/0.970/0.958/0.964 | 0.842/0.889/0.874/0.879/0.874/0.870 |
+| g6 @ 60/85/106/128/150/174 stems | 0.975/0.969/0.987/0.987/0.994/0.975 | 0.831/0.920/0.914/0.936/0.894/0.907 |
+
+Means: basic-pitch 0.8830 mix, 0.8933 stems; mono 0.8735 mix, 0.8780
+stems (48-row mono mean 0.8757). On the sf2 rows most basic-pitch false
+notes were chord-voice notes at a harmonic of a sounding bass or melody
+note (g2 sf2: 89 notes for 50, chords at +28, +12 and +19 over the bass;
+g7 sf2: 37 chords at +12). Share of chord-voice notes that start while a
+bass or melody note sounds 12, 19, 24, 28, 31, 34 or 36 semitones below:
+0.87-1.00 on the songs with no chord part (g2, g6, g7 sf2, mix and
+stems, 0 true chord notes among them), 0.30-0.65 on the songs with one
+(g3, g4). Velocity relative to the partner does not separate them: many
+true g3/g4 chord notes are at 0.6 of the partner or less.
+
+- Kept: `drop_ghost_chords` (`GHOST_CHORDS`, share 0.8, at least 4
+  notes) runs on the final notes of the mix path (`transcribe_samples`)
+  and the stems path (`transcribe_stems`, after the bass stem's notes
+  are in). When at least 80 % of the chords voice is partials, those
+  notes go. basic-pitch mean 0.8830 to 0.9219 (mix) and 0.8933 to
+  0.9213 (stems); no row falls, mono unchanged. A power-chord part
+  (roots, fifths and octaves over the bass) would read as partials; since
+  2026-12-15 the velocity guard keeps it (see the next section).
+
+| Row (sf2) | mix | stems |
+|---|---|---|
+| g2 | 0.719 / 0.943 | 0.741 / 0.926 |
+| g7 | 0.814 / 0.932 | 0.805 / 0.907 |
+| g6 @ 60 | 0.842 / 0.976 | 0.831 / 0.927 |
+| g6 @ 85 | 0.889 / 0.970 | 0.920 / 0.982 |
+| g6 @ 106 | 0.874 / 0.958 | 0.914 / 0.988 |
+| g6 @ 128 | 0.879 / 0.964 | 0.936 / 0.982 |
+| g6 @ 150 | 0.874 / 0.975 | 0.894 / 0.969 |
+| g6 @ 174 | 0.870 / 0.975 | 0.907 / 0.938 |
+
+- The remaining g3/g4 basic-pitch misses: of the missed piano notes, 18
+  (g3 synth) and 16 (g3 sf2) have a detector note at an octave or a
+  twelfth of them at the same onset, and 9 (g3 synth) fall inside a
+  held detector note of the same pitch. 21 missed g4 synth guitar notes
+  are re-strikes inside a held detector note, while 20 chord re-onsets
+  are false: the detector splits held guitar notes at the wrong places.
+  Not tried further: the onset-posterior features already failed to
+  tell re-onsets from re-strikes (above).
+- Dropped: `MONO_MERGE_DIP` 0.35 (from 0.5), to join the g7 sf2 stems
+  lead re-onsets (42 of the 50 false melody notes): g7 sf2 stems 0.784
+  to 0.787 only, g4 sf2 0.429 to 0.371 (mix) and 0.395 to 0.321 (stems).
+- Dropped: `MONO_MERGE_MAX` 0.4 s (from 0.28): g2 synth stems +0.035,
+  g6 @ 85 synth stems +0.049, g7 synth +0.027, but g6 @ 150 and 174 fall
+  0.02-0.046 (repeated eighths merge) and g1 synth 0.016.
+- Dropped: a second merge window for long-held notes (a split 0.9 s or
+  more after the previous segment start, no level dip), aimed at the
+  g7 sf2 stems lead, whose false notes are re-onsets about 1.2 s into
+  held notes. g7 sf2 did not move, while g4 sf2 stems fell 0.395 to
+  0.318 and g6 @ 60 sf2 mix 0.899 to 0.852.
+- Dropped: `htdemucs --shifts 5 --overlap 0.5` for every render (the
+  g4 lead test; the earlier g4-only run gave 0.377, no 48-row mean).
+  With the current code, mono+stems mean 0.8780 to 0.8811 (g4 sf2 0.395
+  to 0.403, g6 @ 85 synth +0.044, g7 sf2 +0.020), but g7 synth falls
+  0.936 to 0.904 and g3 synth 0.635 to 0.618. basic-pitch+stems mean
+  falls 0.9213 to 0.9135 (g6 @ 60 sf2 0.927 to 0.876, g3 sf2 -0.029, g1
+  sf2 -0.027). Separation costs about 5 times as much on the CPU (about
+  2 minutes a song).
+- Stems path: Demucs now runs on the CPU when `CUDA_VISIBLE_DEVICES`
+  hides every GPU (`stems.auto_device`). The Windows Python reached
+  through WSL interop does not inherit that variable, so before this it
+  chose CUDA even under a CPU-only run.
+
+#### Chord tones on the bass's harmonics, held-note splits (2026-12-15)
+
+Same method as above: cached renders, stems and posteriors, 24 rows per
+method, keep rule unchanged. The stems rows of this round's baseline came
+from a fresh Demucs pass: basic-pitch+stems 0.9168 and mono+stems 0.8767
+(0.9213 and 0.8780 above); basic-pitch 0.9219 and mono 0.8735 match.
+
+| Lever | Status | Result |
+|---|---|---|
+| Power-chord guard in `drop_ghost_chords` (`GHOST_CHORDS_VEL` 0.8) | Kept | The partials' median velocity is 0.56-0.72 of the note under them on every eval song (90th percentile at most 0.77); a played power chord is as loud as the bass. The filter now keeps the chords voice when that median ratio is 0.8 or more. No row moves; the new test with a root-fifth-octave part over the bass failed before and passes now. |
+| Harmonic-ghost filter off (diagnostic) | Not kept | The g3 misses are chord roots and fifths at +12/+19 over the bass that `_drop_harmonic_ghosts` drops (their amplitude ratio, 2.0-2.8, overlaps the true ghosts'). With the filter off basic-pitch falls 0.9219 to 0.9187 and basic-pitch+stems 0.9168 to 0.9070 (9 rows fall). |
+| Ghost kept when a non-ghost note 1-4 semitones away starts with it (first version) | Dropped | basic-pitch 0.9219 to 0.9251, stems 0.9168 to 0.9195 (g3 synth +0.068), but g6 @ 150 sf2 falls 0.018 (mix) and 0.024 (stems) and g6 @ 60 sf2 stems 0.016: a partial next to the melody note was kept. |
+| Same, with ghost and neighbour both under the highest note struck with them (`HG_CHORD_KEEP`) | Kept | basic-pitch 0.9219 to 0.9260, basic-pitch+stems 0.9168 to 0.9207, no row falls. g3 synth 0.754 to 0.815 (chords 0.535 to 0.700), g3 sf2 0.779 to 0.810, g3 stems +0.032/+0.049, g4 rows +0.002 to +0.007. |
+| Same-pitch split joined when the level does not rise at the boundary (`MONO_MERGE_RISE` 1.2, melody register, 0.32 s or more after the note start) | Kept | For the g7 sf2 stems lead (false re-onsets about 0.45 s into held flute notes, past `MONO_MERGE_MAX`). mono 0.8735 to 0.8873, mono+stems 0.8767 to 0.8880, no row falls more than 0.01 (g5 synth -0.008). g7 sf2 stems 0.784 to 0.833 (melody 0.636 to 0.704), g1 sf2 0.712 to 0.800, g2 sf2 0.917 to 0.980, g5 sf2 0.908 to 0.952, g7 synth 0.848 to 0.894. |
+| Same at ratio 1.1 | Dropped | mono 0.8830, mono+stems 0.8835 (smaller gains); g1 synth stems still falls 0.016. |
+| Same without the register and 0.32 s limits | Dropped | At ratio 100 (forced on) g7 sf2 bass falls 1.0 to 0.667: a SoundFont bass decays and re-attacks with no level rise. Without the 0.32 s minimum g1 synth stems falls 0.016: repeated E4 eighths 0.3 s apart join. |
+| Level-dip test added to the late join | Dropped | No row moved (same as without it). |
+
+A first version compared the level around the note onset, which sits one
+attack lead (1024 samples) after the segment boundary, so the join never
+fired (no row moved even when forced on); it now reads the level around
+the boundary.
+
+Not done this round: an octave/twelfth correction for the g4 misses. The
+g4 guitar re-strike detector came in the next round (below). The g3
+octave/twelfth misses were the harmonic-ghost drops fixed above.
+
+Means with both kept levers on (one full run, every row): basic-pitch
+0.9219 to 0.9260, basic-pitch+stems 0.9168 to 0.9207, mono 0.8735 to
+0.8873, mono+stems 0.8767 to 0.8880; no row falls by more than 0.01.
+
+Gate: g2 sf2 basic-pitch raised from 0.80 to 0.85 (measured 0.943).
+
+#### Re-strike splits, re-onset joins (2026-12-15)
+
+Same method and keep rule (24 rows per method, no row may fall by more
+than 0.005, the mean must rise). The stems rows come from the current
+stems cache, a later Demucs pass than the one above: basic-pitch+stems
+starts at 0.9245 and mono+stems at 0.8902 (0.9207 and 0.8880 above);
+basic-pitch 0.9260 and mono 0.8873 match.
+
+| Method | Start | Re-strike split | Re-onset join (final) |
+|---|---|---|---|
+| basic-pitch | 0.9260 | 0.9264 | 0.9276 |
+| basic-pitch+stems | 0.9245 | 0.9249 | 0.9258 |
+| mono | 0.8873 | 0.8873 | 0.8873 |
+| mono+stems | 0.8902 | 0.8902 | 0.8902 |
+
+| Lever | Status | Result |
+|---|---|---|
+| Re-strike split (`_split_restrikes`): cut a held note where the energy at its own frequency rises `RESTRIKE_RISE` 2.0 times and the onset head peaks 0.45 or more there; not in bass notes, only under a note sounding more than 2 semitones higher (not at a harmonic) | Kept | For the g4 strummed guitar: the decoder bridges a re-strike's activation dip, so a chord struck every half beat reads as one long note per string (22 of 25 missed g4 synth guitar notes). Means in the table; mono rows do not move. |
+| Re-onset join at rise 1.02, no top-line limit | Dropped | basic-pitch 0.9264 to 0.9231: joining chord notes changed the partial share in `drop_ghost_chords`, which then dropped the g3 sf2 chords voice (0.810 to 0.688, chords 0.673 to 0.241); g4 sf2 0.671 to 0.646. |
+| Same at rise 0.8 | Dropped | basic-pitch 0.9269, but g4 synth falls 0.010, g4 sf2 0.009, g3 sf2 0.008. |
+| Join for the top line only (`REONSET_TOP`), rise 1.02 | Dropped | basic-pitch 0.9264 to 0.9282, basic-pitch+stems 0.9249 to 0.9264, but g4 synth falls 0.007 (chords 0.731 to 0.718): a guitar note is the top line between lead notes. |
+| Same from MIDI 55 | Dropped | Same rows and means as from MIDI 0 (0.9283 / 0.9264, g4 synth -0.007). |
+| Same at rise 1.2 | Dropped | basic-pitch 0.9273, stems 0.9265, but g1 synth falls 1.000 to 0.984 (mix and stems) and g4 synth 0.018. |
+| Same from MIDI 66 (`REONSET_MIN_MIDI`, above the g4 guitar's F4) | Kept (`REONSET_JOIN` on) | basic-pitch 0.9264 to 0.9276, basic-pitch+stems 0.9249 to 0.9258, no row falls. g3 synth +0.008 (stems +0.009), g6 sf2 at 85, 150 and 174 bpm +0.006, g7 sf2 +0.003 (stems +0.007): melody re-onsets in held notes. |
+| Join a chord-register restart (MIDI 52 or higher) whose mean frame activation is under 0.4 | Dropped | g4 sf2 0.671 to 0.693 (precision 0.562 to 0.602), but basic-pitch falls to 0.9239 (g6 @ 128 sf2 0.964 to 0.899) and stems to 0.9226. |
+| Same under 0.35 | Dropped | g4 sf2 0.671 to 0.682 (258 to 251 notes), stems 0.660 to 0.667, basic-pitch 0.9270, but basic-pitch+stems 0.9249 to 0.9248 and g3 synth stems falls 0.007 (chords 0.600 to 0.582). |
+
+g4 sf2 precision (0.562, 258 notes for 174) is the largest headroom: of
+113 false notes, 42 are chord notes that restart a held note of the same
+pitch, mostly the E3/F3 pad (24) on beats and half beats where the
+kick and snare sound. Among the 104 raw same-pitch restarts in g4 sf2
+(68 true re-strikes, 36 false), no audio feature tried separates them:
+the energy rise at the note's frequency is larger at the false ones
+(median 3.1 for both, upper quartile 12.1 against 5.6: the drums put
+energy at 165-175 Hz), the rise over the neighbouring semitones does not
+help (a 1024-sample window spans about two semitones at E3), and the
+onset posterior overlaps (medians 0.45 and 0.59). Only the frame
+activation splits a few (under 0.4: 16 false, 3 true), and that join
+fails on other songs (above). The activation join did not touch
+`drop_ghost_chords` (g3 sf2 mix did not move).
 
 ### Real recording
 

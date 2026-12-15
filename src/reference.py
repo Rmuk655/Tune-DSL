@@ -67,7 +67,8 @@ def blep_params(ev, bandlimit, sample_rate: int = SAMPLE_RATE):
     slide start or the target), at most 0.5. Notes whose pitch moves
     (slide, vibrato, bend) replace it by the per-sample step (blep_step)
     in _mix_events."""
-    if not bandlimit or getattr(ev, "waveform", None) not in BANDLIMITED or ev.freq_hz is None:
+    if not bandlimit or getattr(ev, "waveform", None) not in BANDLIMITED + ("supersaw",) \
+            or ev.freq_hz is None:
         return None
     f = float(ev.freq_hz)
     sf = getattr(ev, "slide_from_freq", None)
@@ -90,11 +91,76 @@ def poly_blep(t: np.ndarray, dt: float, idt: float) -> np.ndarray:
     return np.where(t < dt, a, np.where(t > 1.0 - dt, b, 0.0))
 
 
+# Opt-in synth timbres (`instrument lead = supersaw`). Each is a pure
+# function of the note's unwrapped phase `raw` (cycles since the note
+# start), its wrapped phase and the time t since the note start, so a
+# slide, vibrato or bend moves every partial together. Detuned voices
+# run at raw * ratio + offset. The C++ (codegen.py) and MLIR
+# (codegen_mlir.py) backends give them ids 9 / 10 / 11 / 12 and repeat
+# the same operations in the same order.
+TIMBRES = ("supersaw", "warmpad", "subbass", "epiano")
+_K60 = -6.907755278982137        # ln(1e-3): exponential decay to -60 dB
+
+
+def _frac(raw: np.ndarray, ratio: float, offset: float) -> np.ndarray:
+    q = raw * ratio + offset
+    return q - np.floor(q)
+
+
+def _soft_voice(p: np.ndarray) -> np.ndarray:
+    """warmpad voice: fundamental with weak 2nd and 3rd harmonics (sin 2a
+    and sin 3a from sin a and cos a), a gently low-passed spectrum."""
+    s = np.sin(2 * np.pi * p)
+    c = np.cos(2 * np.pi * p)
+    h2 = (s + s) * c
+    h3 = s * (3.0 - 4.0 * (s * s))
+    return (s + 0.25 * h2) + 0.08 * h3
+
+
+def timbre_sample(waveform: str, raw: np.ndarray, phase: np.ndarray, t: np.ndarray,
+                  blep=None) -> np.ndarray:
+    """One of TIMBRES. blep = (dt, 1/dt) (--bandlimit) makes the supersaw's
+    three saws band-limited with the note's step."""
+    if waveform == "supersaw":
+        # three saws: centre, +12 cents and -12 cents, fixed start phases
+        ps = (phase, _frac(raw, 1.007, 0.31), _frac(raw, 0.993, 0.67))
+        saws = [2.0 * p - 1.0 for p in ps]
+        if blep is not None:
+            saws = [s - poly_blep(p, blep[0], blep[1]) for s, p in zip(saws, ps)]
+        return ((saws[0] + 0.7 * saws[1]) + 0.7 * saws[2]) * 0.42
+    if waveform == "warmpad":
+        # three soft voices, +-7 cents apart: a slow chorus
+        v0 = _soft_voice(phase)
+        v1 = _soft_voice(_frac(raw, 1.004, 0.23))
+        v2 = _soft_voice(_frac(raw, 0.996, 0.61))
+        return ((v0 + 0.4 * v1) + 0.4 * v2) * 0.5
+    if waveform == "subbass":
+        # sine fundamental, a sine one octave below, weak 2nd and 3rd harmonics
+        s = np.sin(2 * np.pi * phase)
+        c = np.cos(2 * np.pi * phase)
+        sub = np.sin(2 * np.pi * _frac(raw, 0.5, 0.0))
+        h2 = (s + s) * c
+        h3 = s * (3.0 - 4.0 * (s * s))
+        return (((s + 0.5 * sub) + 0.3 * h2) + 0.15 * h3) * 0.7
+    if waveform == "epiano":
+        # two-operator FM, ratio 1: the index falls from 1.9 to 0.3 (bright
+        # attack, mellow tail) and the tone decays to -60 dB in 3 s
+        a = 2 * np.pi * phase
+        index = 0.3 + 1.6 * np.exp(_K60 * t / 0.8)
+        return np.sin(a + index * np.sin(a)) * np.exp(_K60 * t / 3.0)
+    raise ValueError(f"unknown timbre {waveform!r}")
+
+
 def waveform_sample(waveform: str, phase: np.ndarray, idx: "np.ndarray | None" = None,
-                    blep=None) -> np.ndarray:
+                    blep=None, raw: "np.ndarray | None" = None,
+                    t: "np.ndarray | None" = None) -> np.ndarray:
     """phase is in [0, 1) per-sample, representing position within one cycle.
     idx (absolute sample index) is only used by "noise", which ignores phase.
-    blep = (dt, 1/dt) from blep_params makes saw / square / pulse band-limited."""
+    blep = (dt, 1/dt) from blep_params makes saw / square / pulse band-limited.
+    The TIMBRES also need raw (unwrapped phase) and t (seconds into the note)."""
+    if waveform in TIMBRES:
+        assert raw is not None and t is not None, "timbres need raw phase and time"
+        return timbre_sample(waveform, raw, phase, t, blep)
     if blep is not None and waveform in BANDLIMITED:
         dt, idt = blep
         if waveform == "saw":
@@ -464,8 +530,10 @@ def _tonal_voice(name, tune_hz, n, t, noise, sample_rate):
         f0, f1, sweep_sec, amp, dec = glide
         wave = wave + amp * _sweep(t, f0, f1, sweep_sec, sample_rate) * _decay(t, dec)
     if nz is not None:
-        amp, dec, cutoff = nz
+        amp, dec, cutoff, lp = nz
         h = apply_highpass(noise, cutoff, sample_rate) if cutoff > 0 else noise
+        if lp > 0:
+            h = apply_lowpass(h, lp, sample_rate)
         wave = wave + amp * h * _decay(t, dec)
     return wave
 
@@ -547,7 +615,8 @@ def _event_seconds(ev, tempo_bpm):
     return start_sec, dur_sec
 
 
-def mod_phase(ev, n: int, sample_rate: int, slide_from=None, with_step=False):
+def mod_phase(ev, n: int, sample_rate: int, slide_from=None, with_step=False,
+              unwrapped=False):
     """Phase of a note whose pitch moves (vibrato and/or a bend curve,
     optionally on top of a slide). Pitch offset in semitones at t:
         bend(u), u = t/T: piecewise linear through the note's points
@@ -582,6 +651,9 @@ def mod_phase(ev, n: int, sample_rate: int, slide_from=None, with_step=False):
     raw = np.empty(n, dtype=np.float64)
     raw[0] = 0.0
     raw[1:] = np.cumsum(step[:-1])
+    if unwrapped:
+        # (unwrapped phase, per-sample phase step): the timbres use both
+        return raw, step
     if with_step:
         # (phase, per-sample phase step): the step feeds polyBLEP
         return np.mod(raw, 1.0), step
@@ -619,8 +691,14 @@ def _mix_events(buffer: np.ndarray, note_events, tempo_bpm: float, sample_rate: 
 
         slide_from = getattr(ev, "slide_from_freq", None)
         blep = blep_params(ev, bandlimit, sample_rate)
+        raw = None
         if getattr(ev, "vibrato", None) is not None or getattr(ev, "bend", None) is not None:
-            if blep is not None:
+            if ev.waveform in TIMBRES:
+                raw, step = mod_phase(ev, n, sample_rate, slide_from, unwrapped=True)
+                phase = np.mod(raw, 1.0)
+                if blep is not None:
+                    blep = blep_step(step)
+            elif blep is not None:
                 phase, step = mod_phase(ev, n, sample_rate, slide_from, with_step=True)
                 blep = blep_step(step)
             else:
@@ -638,15 +716,17 @@ def _mix_events(buffer: np.ndarray, note_events, tempo_bpm: float, sample_rate: 
             T = n / sample_rate  # actual rendered duration, matches sample count exactly
             phase_raw = f1 * t + (f2 - f1) * (t * t) / (2.0 * T)
             phase = np.mod(phase_raw, 1.0)
+            raw = phase_raw
             if blep is not None:
                 # instantaneous frequency f1 + (f2-f1)*t/T, per sample
                 blep = blep_step((f1 + ((f2 - f1) * t) / T) / sample_rate)
         else:
-            phase = np.mod(ev.freq_hz * t, 1.0)
+            raw = ev.freq_hz * t
+            phase = np.mod(raw, 1.0)
 
         idx = start_sample + np.arange(n, dtype=np.int64)
         assert isinstance(phase, np.ndarray)
-        wave = waveform_sample(ev.waveform, phase, idx, blep)
+        wave = waveform_sample(ev.waveform, phase, idx, blep, raw, t)
 
         # envelope: per-instrument attack/release override if given,
         # otherwise the default short 5ms fade (click prevention). Each
@@ -745,9 +825,17 @@ def render_track_stem(result, track_index: int, sample_rate: int = SAMPLE_RATE) 
     stem = np.zeros(total, dtype=np.float64)
     stem = _mix_events(stem, track.events, result.tempo_bpm, sample_rate,
                        {track.instrument: info.gain}, getattr(result, "bandlimit", False))
-    if info.effects:
-        stem = apply_effects(stem, info.effects, sample_rate)
+    effects = track_effects(result, track)
+    if effects:
+        stem = apply_effects(stem, effects, sample_rate)
     return stem
+
+
+def track_effects(result, track) -> list:
+    """A track's effect chain: its instrument's effects, then the effects
+    scoped to its pattern and play (`with`)."""
+    scoped = getattr(track, "effects", None) or []
+    return list(_info(result, track.instrument).effects) + list(scoped)
 
 
 def render_key(result, duck, sample_rate: int = SAMPLE_RATE) -> np.ndarray:
@@ -820,7 +908,8 @@ def render_tracks(result, sample_rate: int = SAMPLE_RATE, stereo=None) -> np.nda
     used = {t.instrument for t in result.tracks}
     per_track = stereo or mixing.has_bus_or_automation(result) or any(
         _info(result, name).effects or _info(result, name).is_drums
-        or mixing.has_track_mixing(_info(result, name)) for name in used)
+        or mixing.has_track_mixing(_info(result, name)) for name in used) or any(
+        getattr(t, "effects", None) for t in result.tracks)
 
     if not per_track:
         buffer = np.zeros(_track_total_samples(result, events, sample_rate), dtype=np.float64)

@@ -6,6 +6,7 @@ Converts source text into a flat list of Tokens.
 
 from dataclasses import dataclass
 from enum import Enum, auto
+from typing import Any
 
 
 class TokType(Enum):
@@ -46,6 +47,13 @@ class TokType(Enum):
     ASSIGN = auto()        # =
     AT = auto()             # @  (velocity marker: note C4 : 1/4 @ 0.7)
     TILDE = auto()          # ~  (tie marker: note C4 : 2 ~)
+    DOTDOT = auto()         # ..  (range: for i in 0..4)
+    EQ = auto()             # ==  (compile-time conditions)
+    NE = auto()             # !=
+    LT = auto()             # <
+    LE = auto()             # <=
+    GT = auto()             # >
+    GE = auto()             # >=
 
     NEWLINE = auto()
     EOF = auto()
@@ -76,7 +84,9 @@ _DIGITS = frozenset("0123456789")
 @dataclass
 class Token:
     type: TokType
-    value: object
+    # str for IDENT/PITCH/keyword/symbol tokens, int or float for INT/FLOAT;
+    # Any because the type depends on `type`, which pyright cannot track
+    value: Any
     line: int
     col: int
 
@@ -145,6 +155,7 @@ class Lexer:
             self.pos = 1
         while self.pos < len(self.src):
             c = self._peek()
+            assert c is not None  # loop condition: pos < len(src)
 
             if c in (" ", "\t", "\r"):
                 self._advance()
@@ -172,7 +183,7 @@ class Lexer:
                     self._add(TokType.PITCH, text, line, col)
                     continue
                 text = self._advance()
-                while self._peek() is not None and (self._peek().isalnum() or self._peek() == "_"):
+                while (ch := self._peek()) is not None and (ch.isalnum() or ch == "_"):
                     text += self._advance()
                 if text in KEYWORDS:
                     self._add(KEYWORDS[text], text, line, col)
@@ -194,6 +205,18 @@ class Lexer:
                     self._add(TokType.FLOAT, float(text), line, col)
                 else:
                     self._add(TokType.INT, int(text), line, col)
+                continue
+
+            pair = {"..": TokType.DOTDOT, "==": TokType.EQ, "!=": TokType.NE,
+                    "<=": TokType.LE, ">=": TokType.GE}.get(c + (self._peek(1) or ""))
+            if pair is not None:
+                self._advance()
+                self._advance()
+                self._add(pair, self.src[self.pos - 2:self.pos], line, col)
+                continue
+            if c in ("<", ">"):
+                self._advance()
+                self._add(TokType.LT if c == "<" else TokType.GT, c, line, col)
                 continue
 
             single = {

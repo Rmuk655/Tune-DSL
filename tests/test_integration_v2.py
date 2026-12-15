@@ -108,8 +108,11 @@ def test_song_analyzes_with_every_feature(song_file):
     res = analyze(parse(song_file.read_text()))
     for f in ("kit", "pan", "track_effects", "reverb", "tempo_map", "time", "tie",
               "tuplet", "use", "arrangement", "transpose", "gain", "program"):
+        assert res.features is not None
         assert f in res.features, f
+    assert res.tempo_map is not None
     assert [p.bpm for p in res.tempo_map] == [110, 90]
+    assert res.tracks is not None
     assert res.stereo and len(res.tracks) == 15
 
 
@@ -155,6 +158,7 @@ def test_transcribed_song_compiles(song_file, tmp_path):
     src = tune.read_text()
     assert "instrument bass = triangle program 34" in src
     res = analyze(parse(src))
+    assert res.tracks is not None
     assert sum(len(t.events) for t in res.tracks) > 20
     assert run("tune.py", str(tune), "-o", str(tmp_path / "t.wav")).returncode == 0
 

@@ -1,6 +1,8 @@
 import sys, os
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
+from typing import Type, TypeVar
+
 import pytest
 from parser import parse, ParseError
 from ast_nodes import (
@@ -8,6 +10,14 @@ from ast_nodes import (
     NoteStmt, ChordStmt, RestStmt, RepeatStmt, EffectStmt,
     Num, Ident, Pitch, BinOp, UnaryOp,
 )
+
+T = TypeVar("T")
+
+
+def _is(node, cls: Type[T]) -> T:
+    """node, checked to be a cls (the AST types child nodes as object)."""
+    assert isinstance(node, cls)
+    return node
 
 
 def test_tempo_stmt():
@@ -37,37 +47,37 @@ def test_let_with_fraction_expr():
     assert stmt.expr.op == "+"
     assert isinstance(stmt.expr.left, BinOp) and stmt.expr.left.op == "/"
     assert isinstance(stmt.expr.right, BinOp) and stmt.expr.right.op == "/"
-    assert stmt.expr.left.left.value == 1
-    assert stmt.expr.left.right.value == 4
-    assert stmt.expr.right.left.value == 1
-    assert stmt.expr.right.right.value == 8
+    assert _is(stmt.expr.left.left, Num).value == 1
+    assert _is(stmt.expr.left.right, Num).value == 4
+    assert _is(stmt.expr.right.left, Num).value == 1
+    assert _is(stmt.expr.right.right, Num).value == 8
 
 
 def test_operator_precedence_mul_over_add():
     # 2 + 3 * 4  ->  2 + (3*4), not (2+3)*4
     prog = parse("let x = 2 + 3 * 4\n")
-    expr = prog.statements[0].expr
+    expr = _is(prog.statements[0], LetStmt).expr
     assert isinstance(expr, BinOp) and expr.op == "+"
-    assert expr.left.value == 2
+    assert _is(expr.left, Num).value == 2
     assert isinstance(expr.right, BinOp) and expr.right.op == "*"
-    assert expr.right.left.value == 3
-    assert expr.right.right.value == 4
+    assert _is(expr.right.left, Num).value == 3
+    assert _is(expr.right.right, Num).value == 4
 
 
 def test_unary_minus():
     prog = parse("let x = -3\n")
-    expr = prog.statements[0].expr
+    expr = _is(prog.statements[0], LetStmt).expr
     assert isinstance(expr, UnaryOp)
     assert expr.op == "-"
-    assert expr.operand.value == 3
+    assert _is(expr.operand, Num).value == 3
 
 
 def test_ident_in_expr():
     prog = parse("let x = freq * 2\n")
-    expr = prog.statements[0].expr
+    expr = _is(prog.statements[0], LetStmt).expr
     assert isinstance(expr, BinOp) and expr.op == "*"
     assert isinstance(expr.left, Ident) and expr.left.name == "freq"
-    assert expr.right.value == 2
+    assert _is(expr.right, Num).value == 2
 
 
 def test_note_stmt():
@@ -79,32 +89,33 @@ def test_note_stmt():
     note = pat.body[0]
     assert isinstance(note, NoteStmt)
     assert note.pitch.name == "C4"
-    assert note.duration.op == "/"
+    assert _is(note.duration, BinOp).op == "/"
 
 
 def test_chord_stmt():
     prog = parse("pattern m {\n  chord [C4, E4, G4] : 1/2\n}\n")
-    chord = prog.statements[0].body[0]
+    chord = _is(prog.statements[0], PatternDecl).body[0]
     assert isinstance(chord, ChordStmt)
     assert [p.name for p in chord.pitches] == ["C4", "E4", "G4"]
-    assert chord.duration.left.value == 1
-    assert chord.duration.right.value == 2
+    assert isinstance(chord.duration, BinOp)
+    assert _is(chord.duration.left, Num).value == 1
+    assert _is(chord.duration.right, Num).value == 2
 
 
 def test_rest_stmt():
     prog = parse("pattern m {\n  rest : 1/8\n}\n")
-    rest = prog.statements[0].body[0]
+    rest = _is(prog.statements[0], PatternDecl).body[0]
     assert isinstance(rest, RestStmt)
-    assert rest.duration.right.value == 8
+    assert _is(_is(rest.duration, BinOp).right, Num).value == 8
 
 
 def test_repeat_nested_body():
     src = "pattern m {\n  repeat 4 {\n    note C4 : 1/4\n    rest : 1/8\n  }\n}\n"
     prog = parse(src)
-    pat = prog.statements[0]
+    pat = _is(prog.statements[0], PatternDecl)
     rep = pat.body[0]
     assert isinstance(rep, RepeatStmt)
-    assert rep.count.value == 4
+    assert _is(rep.count, Num).value == 4
     assert len(rep.body) == 2
     assert isinstance(rep.body[0], NoteStmt)
     assert isinstance(rep.body[1], RestStmt)
@@ -136,7 +147,7 @@ def test_full_program_end_to_end():
     prog = parse(src)
     kinds = [type(s).__name__ for s in prog.statements]
     assert kinds == ["TempoStmt", "InstrumentDecl", "PatternDecl", "PlayStmt"]
-    pat = prog.statements[2]
+    pat = _is(prog.statements[2], PatternDecl)
     assert len(pat.body) == 5  # note, note, chord, rest, repeat
     assert isinstance(pat.body[4], RepeatStmt)
 
@@ -171,28 +182,32 @@ def test_unknown_top_level_token_raises():
 def test_parens_override_precedence():
     # (2 + 3) * 4  ->  (2+3)*4, not 2 + (3*4)
     prog = parse("let x = (2 + 3) * 4\n")
-    expr = prog.statements[0].expr
+    expr = _is(prog.statements[0], LetStmt).expr
     assert isinstance(expr, BinOp) and expr.op == "*"
     assert isinstance(expr.left, BinOp) and expr.left.op == "+"
-    assert expr.left.left.value == 2
-    assert expr.left.right.value == 3
-    assert expr.right.value == 4
+    assert _is(expr.left.left, Num).value == 2
+    assert _is(expr.left.right, Num).value == 3
+    assert _is(expr.right, Num).value == 4
 
 
 def test_parens_in_duration_expr():
     prog = parse("pattern m {\n  note C4 : (1 + 1) / 8\n}\n")
-    note = prog.statements[0].body[0]
+    note = _is(_is(prog.statements[0], PatternDecl).body[0], NoteStmt)
+    assert isinstance(note.duration, BinOp)
     assert note.duration.op == "/"
-    assert note.duration.left.op == "+"
-    assert note.duration.right.value == 8
+    assert _is(note.duration.left, BinOp).op == "+"
+    assert _is(note.duration.right, Num).value == 8
 
 
 def test_nested_parens():
     prog = parse("let x = ((1 + 2) * (3 + 4))\n")
-    expr = prog.statements[0].expr
+    expr = _is(prog.statements[0], LetStmt).expr
     assert isinstance(expr, BinOp) and expr.op == "*"
-    assert expr.left.op == "+" and expr.left.left.value == 1 and expr.left.right.value == 2
-    assert expr.right.op == "+" and expr.right.left.value == 3 and expr.right.right.value == 4
+    assert isinstance(expr.left, BinOp) and isinstance(expr.right, BinOp)
+    assert expr.left.op == "+" and _is(expr.left.left, Num).value == 1 \
+        and _is(expr.left.right, Num).value == 2
+    assert expr.right.op == "+" and _is(expr.right.left, Num).value == 3 \
+        and _is(expr.right.right, Num).value == 4
 
 
 def test_unclosed_paren_raises():
@@ -207,28 +222,28 @@ def test_empty_parens_raises():
 
 def test_single_line_pattern_body():
     prog = parse("pattern m { note C4 : 1/4 }\n")
-    pat = prog.statements[0]
+    pat = _is(prog.statements[0], PatternDecl)
     assert len(pat.body) == 1
     assert isinstance(pat.body[0], NoteStmt)
 
 
 def test_note_with_velocity():
     prog = parse("pattern m {\n  note C4 : 1/4 @ 0.7\n}\n")
-    note = prog.statements[0].body[0]
+    note = _is(_is(prog.statements[0], PatternDecl).body[0], NoteStmt)
     assert note.velocity is not None
-    assert note.velocity.value == 0.7
+    assert _is(note.velocity, Num).value == 0.7
 
 
 def test_note_without_velocity_defaults_to_none():
     prog = parse("pattern m {\n  note C4 : 1/4\n}\n")
-    note = prog.statements[0].body[0]
+    note = _is(_is(prog.statements[0], PatternDecl).body[0], NoteStmt)
     assert note.velocity is None
 
 
 def test_chord_with_velocity():
     prog = parse("pattern m {\n  chord [C4, E4] : 1/2 @ 0.5\n}\n")
-    chord = prog.statements[0].body[0]
-    assert chord.velocity.value == 0.5
+    chord = _is(_is(prog.statements[0], PatternDecl).body[0], ChordStmt)
+    assert _is(chord.velocity, Num).value == 0.5
 
 
 def test_effect_stmt_one_arg():
@@ -237,12 +252,12 @@ def test_effect_stmt_one_arg():
     assert isinstance(stmt, EffectStmt)
     assert stmt.name == "lowpass"
     assert len(stmt.args) == 1
-    assert stmt.args[0].value == 800
+    assert _is(stmt.args[0], Num).value == 800
 
 
 def test_effect_stmt_two_args():
     prog = parse("effect delay 0.25 0.4\n")
-    stmt = prog.statements[0]
+    stmt = _is(prog.statements[0], EffectStmt)
     assert stmt.name == "delay"
     assert len(stmt.args) == 2
 

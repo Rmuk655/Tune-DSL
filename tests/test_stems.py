@@ -51,6 +51,7 @@ def _render_parts(src, tmp_path):
     out = {}
     for inst, stem in names.items():
         part = analyze(parse(src))
+        assert part.tracks is not None
         part.tracks = [t for t in part.tracks if t.instrument == inst]
         y = np.asarray(reference.render_tracks(part, sample_rate=SR), dtype=np.float32)
         y = y.mean(axis=1) if y.ndim == 2 else y
@@ -162,6 +163,7 @@ def test_separate_caches_by_file_hash(tmp_path, monkeypatch):
     write_wav(src, (0.1 * np.random.default_rng(0).standard_normal(SR // 4)).astype(np.float32), SR)
     calls = []
     monkeypatch.setattr(stems, "_run", _fake_run(calls))
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
     runner = stems.DemucsRunner("subprocess", ["py"], False, True, "test")
     out = str(tmp_path / "cache")
     a = stems.separate(src, out, runner=runner, log=lambda m: None)
@@ -190,6 +192,21 @@ def test_separate_many_runs_once_and_dedups(tmp_path, monkeypatch):
                               log=lambda m: None)
     assert len(calls) == 1 and len(calls[0][1]) == 2 and calls[0][0] == "cpu"
     assert res[0] == res[2] != res[1]
+
+
+def test_auto_device_honours_hidden_gpus(monkeypatch):
+    # a Windows python reached through WSL interop does not inherit
+    # CUDA_VISIBLE_DEVICES, so a CPU-only run is decided on this side
+    gpu = stems.DemucsRunner("subprocess", ["py"], True, True, "test")
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+    assert stems.auto_device(gpu) == "cuda"
+    for hidden in ("-1", ""):
+        monkeypatch.setenv("CUDA_VISIBLE_DEVICES", hidden)
+        assert stems.auto_device(gpu) == "cpu"
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0")
+    assert stems.auto_device(gpu) == "cuda"
+    cpu = stems.DemucsRunner("subprocess", ["py"], False, False, "test")
+    assert stems.auto_device(cpu) == "cpu"
 
 
 def test_separate_missing_file(tmp_path):
@@ -254,6 +271,7 @@ def test_cli_stems_end_to_end(tmp_path, monkeypatch):
     assert "= kit" in text and "hit " in text
     assert "drums" in text.splitlines()[4]          # "# Parts from the separated stems: ..."
     compiled = analyze(parse(text))
+    assert compiled.tracks is not None
     assert any(getattr(e, "drum", None) for t in compiled.tracks for e in t.events)
 
 

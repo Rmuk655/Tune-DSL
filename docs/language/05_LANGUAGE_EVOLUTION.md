@@ -28,9 +28,14 @@ chord-sheet companion format and MIDI export.
   arguments; there's no way to write one melodic shape and instantiate
   it transposed/scaled without literally rewriting it.
 - **No tempo changes mid-song.** `tempo` is a single global value for
-  the whole program.
+  the whole program. (Lifted in v2: step changes `tempo <bpm> at
+  [bar] <pos>` and `tempo` inside `song`, plus linear ramps `accel` /
+  `rit` / `tempo A to B`, on all three backends, §5.5. Tempo still
+  cannot change inside a pattern body.)
 - **No per-instrument or per-pattern effect scoping.** `effect` always
-  applies to the entire final mix.
+  applies to the entire final mix. (Partly lifted in v2:
+  `effect ... on <instrument>` on all three backends, §5.5. Per-pattern
+  and per-`play` scoping still do not exist.)
 - **No stereo/spatial audio.** Every backend renders mono. (Lifted in v2:
   `pan` and stereo output on all three backends, §5.5.)
 - **No physical-modeling instrument timbres.** Both core Tune
@@ -80,8 +85,15 @@ ARCH-011):
 | static levels, effects only per track or on the mix | `automate volume` / `fade` on tracks and the master; `bus` / `send` shared effect buses; `master loud`, `drive`, `multiband` (§3.13) |
 | step tempo changes only | tempo ramps: `accel` / `rit to <bpm> over <n> bars`, `tempo A to B from bar X to bar Y` (§3.11, ARCH-016) |
 
-Still deliberately absent: runtime variables and conditionals,
-parameterized patterns (`use ... transpose` covers the common case),
+Compile-time constructs (§3.14, ARCH-016b/c/d) lift the "no
+parameterized patterns" and "no conditionals or loops" limits of §5.3
+at compile time only: `pattern riff(root, v) { note root ... @ v }` with
+`use riff(C4, 0.8)`, `if` / `else if` / `else` on constant conditions,
+and `for x in [list]` / `for i in a..b`. They are expanded in the front
+end into plain v2 statements, so all three backends render them
+unchanged.
+
+Still deliberately absent: runtime variables and runtime conditionals,
 tempo curves other than a linear-in-beats ramp, and tempo or time
 changes inside a pattern body.
 

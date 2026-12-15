@@ -41,6 +41,7 @@ this project already has.
 """
 
 import re
+from typing import Optional
 
 from chord_theory import resolve_chord, ChordError
 
@@ -126,12 +127,13 @@ def parse_chordsheet(text: str):
             num = int(m.group("num")) if m.group("num") else None
             if op == ":" and num == 0:
                 raise ChordSheetError(f"line {lineno}: chord {token!r} needs at least 1 beat")
-            if op == "*" and len(entries) + num > MAX_CHORDS:
-                raise ChordSheetError(f"line {lineno}: {token!r} makes the sheet longer "
-                                      f"than {MAX_CHORDS} chords")
             if op == ":":
                 entries.append((symbol, num))
             elif op == "*":
+                assert num is not None  # the regex captures op and num together
+                if len(entries) + num > MAX_CHORDS:
+                    raise ChordSheetError(f"line {lineno}: {token!r} makes the sheet longer "
+                                          f"than {MAX_CHORDS} chords")
                 for _ in range(num):
                     entries.append((symbol, beats_per_chord))
             else:
@@ -140,8 +142,8 @@ def parse_chordsheet(text: str):
     return tempo, entries
 
 
-def chordsheet_to_tune(text: str, instrument_key: str, instrument_name: str = None,
-                        pattern_name: str = None, include_tempo: bool = True) -> str:
+def chordsheet_to_tune(text: str, instrument_key: str, instrument_name: Optional[str] = None,
+                        pattern_name: Optional[str] = None, include_tempo: bool = True) -> str:
     """Converts chord-sheet text into Tune DSL source: one `instrument`
     declaration, one `pattern` with a `chord [...] : <beats>` line per
     entry, and one `play` statement. include_tempo=False omits the

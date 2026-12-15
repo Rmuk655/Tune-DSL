@@ -57,8 +57,11 @@ import mixing
 import reference as ref
 
 SAMPLE_RATE = 44100
-WAVEFORM_ID = {"sine": 0, "square": 1, "saw": 2, "triangle": 3, "pulse": 4, "noise": 5}
-BL_WAVEFORM_ID = {"saw": 6, "square": 7, "pulse": 8}   # polyBLEP (result.bandlimit)
+WAVEFORM_ID = {"sine": 0, "square": 1, "saw": 2, "triangle": 3, "pulse": 4, "noise": 5,
+               # timbres (reference.timbre_sample)
+               "supersaw": 9, "warmpad": 10, "subbass": 11, "epiano": 12}
+# polyBLEP (result.bandlimit); the supersaw keeps its id and runs polyBLEP when dt > 0
+BL_WAVEFORM_ID = {"saw": 6, "square": 7, "pulse": 8, "supersaw": 9}
 EFFECT_ID = {"lowpass": 0, "highpass": 1, "distortion": 2, "tremolo": 3, "delay": 4}
 
 
@@ -94,6 +97,48 @@ func.func @poly_blep(%t: f64, %dt: f64, %idt: f64) -> f64 {
   %c2 = arith.cmpf ogt, %t, %lim : f64
   %r2 = arith.select %c2, %b, %zero : f64
   %r = arith.select %c1, %a, %r2 : f64
+  return %r : f64
+}
+
+// timbre helpers (reference.timbre_sample): a detuned voice's phase
+// frac(raw * ratio + offset), a polyBLEP saw, a soft (warmpad) voice
+func.func @frac_voice(%raw: f64, %ratio: f64, %offset: f64) -> f64 {
+  %m = arith.mulf %raw, %ratio : f64
+  %q = arith.addf %m, %offset : f64
+  %f = math.floor %q : f64
+  %r = arith.subf %q, %f : f64
+  return %r : f64
+}
+
+func.func @blep_saw(%p: f64, %dt: f64, %idt: f64) -> f64 {
+  %two = arith.constant 2.0 : f64
+  %one = arith.constant 1.0 : f64
+  %scaled = arith.mulf %two, %p : f64
+  %naive = arith.subf %scaled, %one : f64
+  %bp = func.call @poly_blep(%p, %dt, %idt) : (f64, f64, f64) -> f64
+  %r = arith.subf %naive, %bp : f64
+  return %r : f64
+}
+
+func.func @soft_voice(%p: f64) -> f64 {
+  %two_pi = arith.constant 6.283185307179586 : f64
+  %three = arith.constant 3.0 : f64
+  %four = arith.constant 4.0 : f64
+  %w2 = arith.constant 0.25 : f64
+  %w3 = arith.constant 0.08 : f64
+  %a = arith.mulf %two_pi, %p : f64
+  %s = math.sin %a : f64
+  %c = math.cos %a : f64
+  %ss = arith.addf %s, %s : f64
+  %h2 = arith.mulf %ss, %c : f64
+  %sq = arith.mulf %s, %s : f64
+  %sq4 = arith.mulf %four, %sq : f64
+  %k3 = arith.subf %three, %sq4 : f64
+  %h3 = arith.mulf %s, %k3 : f64
+  %m2 = arith.mulf %w2, %h2 : f64
+  %a2 = arith.addf %s, %m2 : f64
+  %m3 = arith.mulf %w3, %h3 : f64
+  %r = arith.addf %a2, %m3 : f64
   return %r : f64
 }
 
@@ -138,7 +183,12 @@ func.func @synth_event(%buffer: memref<?xf64>, %total_samples: index,
         %st_s = arith.divf %fr_s, %sample_rate : f64
         %dt_s = arith.minimumf %st_s, %hlf : f64
         %idt_s = arith.divf %one_s, %dt_s : f64
-        scf.yield %g, %dt_s, %idt_s : f64, f64, f64
+        // only band-limited notes (bl_dt > 0) take it: a plain supersaw keeps 0
+        %zero_s = arith.constant 0.0 : f64
+        %bl_on = arith.cmpf ogt, %bl_dt, %zero_s : f64
+        %dt_g = arith.select %bl_on, %dt_s, %bl_dt : f64
+        %idt_g = arith.select %bl_on, %idt_s, %bl_idt : f64
+        scf.yield %g, %dt_g, %idt_g : f64, f64, f64
       } else {
         %p = arith.mulf %freq, %t : f64
         scf.yield %p, %bl_dt, %bl_idt : f64, f64, f64
@@ -264,6 +314,100 @@ func.func @synth_event(%buffer: memref<?xf64>, %total_samples: index,
         // + 0.5: zero mean (reference.waveform_sample)
         %hv = arith.constant 0.5 : f64
         %v = arith.addf %v0, %hv : f64
+        scf.yield %v : f64
+      }
+      case 9 {
+        // supersaw (reference.timbre_sample); bdt = bidt = 0 makes poly_blep 0
+        %r1 = arith.constant 1.007 : f64
+        %o1 = arith.constant 0.31 : f64
+        %r2 = arith.constant 0.993 : f64
+        %o2 = arith.constant 0.67 : f64
+        %p1 = func.call @frac_voice(%raw, %r1, %o1) : (f64, f64, f64) -> f64
+        %p2 = func.call @frac_voice(%raw, %r2, %o2) : (f64, f64, f64) -> f64
+        %s0 = func.call @blep_saw(%phase, %bdt, %bidt) : (f64, f64, f64) -> f64
+        %s1 = func.call @blep_saw(%p1, %bdt, %bidt) : (f64, f64, f64) -> f64
+        %s2 = func.call @blep_saw(%p2, %bdt, %bidt) : (f64, f64, f64) -> f64
+        %side = arith.constant 0.7 : f64
+        %gain = arith.constant 0.42 : f64
+        %m1 = arith.mulf %side, %s1 : f64
+        %a1 = arith.addf %s0, %m1 : f64
+        %m2 = arith.mulf %side, %s2 : f64
+        %a2 = arith.addf %a1, %m2 : f64
+        %v = arith.mulf %a2, %gain : f64
+        scf.yield %v : f64
+      }
+      case 10 {
+        // warmpad: three soft voices
+        %r1 = arith.constant 1.004 : f64
+        %o1 = arith.constant 0.23 : f64
+        %r2 = arith.constant 0.996 : f64
+        %o2 = arith.constant 0.61 : f64
+        %p1 = func.call @frac_voice(%raw, %r1, %o1) : (f64, f64, f64) -> f64
+        %p2 = func.call @frac_voice(%raw, %r2, %o2) : (f64, f64, f64) -> f64
+        %v0 = func.call @soft_voice(%phase) : (f64) -> f64
+        %v1 = func.call @soft_voice(%p1) : (f64) -> f64
+        %v2 = func.call @soft_voice(%p2) : (f64) -> f64
+        %side = arith.constant 0.4 : f64
+        %gain = arith.constant 0.5 : f64
+        %m1 = arith.mulf %side, %v1 : f64
+        %a1 = arith.addf %v0, %m1 : f64
+        %m2 = arith.mulf %side, %v2 : f64
+        %a2 = arith.addf %a1, %m2 : f64
+        %v = arith.mulf %a2, %gain : f64
+        scf.yield %v : f64
+      }
+      case 11 {
+        // subbass: fundamental, sub octave, weak 2nd and 3rd harmonics
+        %two_pi = arith.constant 6.283185307179586 : f64
+        %half = arith.constant 0.5 : f64
+        %zero = arith.constant 0.0 : f64
+        %angle = arith.mulf %two_pi, %phase : f64
+        %sv = math.sin %angle : f64
+        %c = math.cos %angle : f64
+        %ps = func.call @frac_voice(%raw, %half, %zero) : (f64, f64, f64) -> f64
+        %sa = arith.mulf %two_pi, %ps : f64
+        %sub = math.sin %sa : f64
+        %ss = arith.addf %sv, %sv : f64
+        %h2 = arith.mulf %ss, %c : f64
+        %three = arith.constant 3.0 : f64
+        %four = arith.constant 4.0 : f64
+        %sq = arith.mulf %sv, %sv : f64
+        %sq4 = arith.mulf %four, %sq : f64
+        %k3 = arith.subf %three, %sq4 : f64
+        %h3 = arith.mulf %sv, %k3 : f64
+        %w2 = arith.constant 0.3 : f64
+        %w3 = arith.constant 0.15 : f64
+        %m0 = arith.mulf %half, %sub : f64
+        %a0 = arith.addf %sv, %m0 : f64
+        %m1 = arith.mulf %w2, %h2 : f64
+        %a1 = arith.addf %a0, %m1 : f64
+        %m2 = arith.mulf %w3, %h3 : f64
+        %a2 = arith.addf %a1, %m2 : f64
+        %gain = arith.constant 0.7 : f64
+        %v = arith.mulf %a2, %gain : f64
+        scf.yield %v : f64
+      }
+      case 12 {
+        // epiano: FM, ratio 1, decaying index and level
+        %two_pi = arith.constant 6.283185307179586 : f64
+        %k60 = arith.constant -6.907755278982137 : f64
+        %l_idx = arith.constant 0.8 : f64
+        %l_amp = arith.constant 3.0 : f64
+        %i0 = arith.constant 0.3 : f64
+        %i1 = arith.constant 1.6 : f64
+        %a = arith.mulf %two_pi, %phase : f64
+        %kt = arith.mulf %k60, %t : f64
+        %e1 = arith.divf %kt, %l_idx : f64
+        %d1 = math.exp %e1 : f64
+        %id1 = arith.mulf %i1, %d1 : f64
+        %index = arith.addf %i0, %id1 : f64
+        %m = math.sin %a : f64
+        %im = arith.mulf %index, %m : f64
+        %arg = arith.addf %a, %im : f64
+        %car = math.sin %arg : f64
+        %e2 = arith.divf %kt, %l_amp : f64
+        %d2 = math.exp %e2 : f64
+        %v = arith.mulf %car, %d2 : f64
         scf.yield %v : f64
       }
       default {
@@ -1781,6 +1925,10 @@ def _kit_function(name, sample_rate, tune=None, fname=None):
             cut = pre.f64(hp)
             pre.emit(f"func.call @apply_highpass(%nz, %n, {cut}) "
                      f": (memref<?xf64>, index, f64) -> ()")
+        if noise is not None and noise[3] > 0:     # an Indian piece's noise lowpass
+            cut = pre.f64(noise[3])
+            pre.emit(f"func.call @apply_lowpass(%nz, %n, {cut}) "
+                     f": (memref<?xf64>, index, f64) -> ()")
         allocs.append("%nz")
     if sweep is not None:
         f_start, f_end, sweep_sec = sweep
@@ -1956,7 +2104,7 @@ def _info(result, name):
 def _needs_stems(result):
     """True when reference.render_tracks takes its per-track path, or the
     program uses reverb / drum hits (not handled by the legacy driver)."""
-    if result.stereo:
+    if result.stereo or any(getattr(t, "effects", None) for t in result.tracks):
         return True
     for track in result.tracks:
         info = _info(result, track.instrument)
@@ -1991,7 +2139,7 @@ def _generate_stems(result, sample_rate):
         (_info(result, t.instrument) is not None
          and (_info(result, t.instrument).effects or _info(result, t.instrument).is_drums
               or mixing.has_track_mixing(_info(result, t.instrument))))
-        for t in result.tracks)
+        or getattr(t, "effects", None) for t in result.tracks)
 
     groups = []   # (events, gain_lookup, effects, (gain_l, gain_r) or None)
     if per_track:
@@ -2002,8 +2150,9 @@ def _generate_stems(result, sample_rate):
             if stereo:
                 angle = ((info.pan if info is not None else 0.0) + 1.0) * np.pi / 4.0
                 pan = (float(np.cos(angle)), float(np.sin(angle)))
-            groups.append((track.events, {track.instrument: gain},
-                           list(info.effects) if info is not None else [], pan, info))
+            effects = list(info.effects) if info is not None else []
+            effects += list(getattr(track, "effects", None) or [])
+            groups.append((track.events, {track.instrument: gain}, effects, pan, info))
     else:
         gains = {name: info.gain for name, info in result.instrument_info.items()}
         groups.append((events, gains, [], None, None))
@@ -2382,13 +2531,17 @@ func.func @run_program(%left: memref<?xf64>, %right: memref<?xf64>) {{
 """
 
 
-class _Generated(TypedDict, total=False):
-    """What _generate returns: the module text and what the C driver needs."""
+class _GeneratedRequired(TypedDict):
     text: str
     total_samples: int
     delay_effects: list
     channels: int
     stems: bool
+
+
+class _Generated(_GeneratedRequired, total=False):
+    """What _generate returns: the module text and what the C driver needs.
+    Only `master` may be missing (stems path only)."""
     master: bool
 
 
@@ -2398,16 +2551,16 @@ def _generate(result, sample_rate) -> _Generated:
         # reference.render_tracks returns an empty buffer (mono, or (0, 2)
         # stereo) before any effect, bus or master stage runs
         text, _, _ = _generate_legacy(result, sample_rate, empty=True)
-        return dict(text=_with_mod_library(text), total_samples=0, delay_effects=[],
+        return _Generated(text=_with_mod_library(text), total_samples=0, delay_effects=[],
                     channels=2 if result.stereo else 1, stems=False)
     if _needs_stems(result):
         text, n, channels = _generate_stems(result, sample_rate)
         text = _with_mod_library(text)
-        return dict(text=text, total_samples=n, delay_effects=[], channels=channels, stems=True,
+        return _Generated(text=text, total_samples=n, delay_effects=[], channels=channels, stems=True,
                     master=getattr(result, "master", None) is not None)
     text, n, delays = _generate_legacy(result, sample_rate)
     text = _with_mod_library(text)
-    return dict(text=text, total_samples=n, delay_effects=delays, channels=1, stems=False)
+    return _Generated(text=text, total_samples=n, delay_effects=delays, channels=1, stems=False)
 
 
 def generate_mlir(result: SemanticResult, sample_rate: int = SAMPLE_RATE):

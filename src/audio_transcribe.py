@@ -147,8 +147,10 @@ def _estimate_tempo(segment_lengths_sec, default_bpm=100.0):
 
 
 def _segment_pitch(chunk: np.ndarray, sample_rate: int, peak: float, min_hz: Optional[float] = None,
-                   octave_ratio: float = 0.9):
-    """(median F0 in Hz or None for a rest/unpitched segment, rms)."""
+                   octave_ratio: float = 0.9, probes: int = 3, skip_first: bool = False):
+    """(median F0 in Hz or None for a rest/unpitched segment, rms).
+    probes: evenly spaced frames read; skip_first drops the first one
+    (the attack)."""
     rms = float(np.sqrt((chunk ** 2).mean())) if len(chunk) else 0.0
     if rms < peak * 0.03:  # effectively silent -> rest
         return None, rms
@@ -157,7 +159,9 @@ def _segment_pitch(chunk: np.ndarray, sample_rate: int, peak: float, min_hz: Opt
     frame_size = min(2048, len(chunk))
     if frame_size < 256:
         return None, rms
-    probe_points = np.linspace(0, max(0, len(chunk) - frame_size), num=3, dtype=int)
+    probe_points = np.linspace(0, max(0, len(chunk) - frame_size), num=probes, dtype=int)
+    if skip_first and len(probe_points) > 1:
+        probe_points = probe_points[1:]
     freqs = []
     for p in probe_points:
         f = _detect_pitch_autocorrelation(chunk[p:p + frame_size], sample_rate, min_hz, octave_ratio)

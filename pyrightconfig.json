@@ -1,4 +1,4 @@
 {
-  "extraPaths": ["src"],
+  "extraPaths": ["src", "gui"],
   "exclude": ["song_inputs", "build", "venv", "**/__pycache__"]
 }

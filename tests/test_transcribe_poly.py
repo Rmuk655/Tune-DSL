@@ -266,3 +266,19 @@ def test_cli(tmp_path, melody):
     assert transcribe_audio.main([str(tmp_path / "missing.wav")]) == 1
     with pytest.raises(SystemExit):
         transcribe_audio.main([str(wav), "--time", "3/5"])
+
+
+def test_harmonic_ghost_filter_keeps_a_struck_triad_over_the_bass():
+    # C2 bass, C3-E3-G3 and a C5 melody note struck with it: C3 and G3 sit
+    # on the bass's 2nd and 3rd harmonics, but E3 next to them shows the
+    # chord is played
+    R = tp.RawNote
+    bass = R(0.0, 1.0, 36, 0.9)
+    chord = [R(0.0, 1.0, m, 0.3) for m in (48, 52, 55)] + [R(0.0, 1.0, 72, 0.8)]
+    kept = tp._drop_harmonic_ghosts([bass] + chord)
+    assert sorted(n.midi for n in kept) == [36, 48, 52, 55, 72]
+    # a lone partial is still dropped, and so is one whose only neighbour
+    # is the melody note on top
+    assert [n.midi for n in tp._drop_harmonic_ghosts([bass, R(0.0, 1.0, 48, 0.3)])] == [36]
+    lone = [bass, R(0.0, 1.0, 55, 0.3), R(0.0, 1.0, 57, 0.8)]
+    assert sorted(n.midi for n in tp._drop_harmonic_ghosts(lone)) == [36, 57]

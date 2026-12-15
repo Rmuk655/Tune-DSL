@@ -224,8 +224,9 @@ compile); the parity tests allow 3 LSB.
 
 `midi_export.py` walks the same `SemanticResult` used by the WAV
 backends — it does not re-parse or re-analyze anything. One MIDI track
-per `play` statement; PPQ 480; the tempo meta-event is written once, on
-the first track; frequencies are converted back to the nearest MIDI
+per `play` statement; PPQ 480; track 0 carries one tempo meta-event per
+tempo-map point (a ramp becomes a staircase of tempo events, one per
+1/16 note, ARCH-016); frequencies are converted back to the nearest MIDI
 note number (the exact inverse of `pitch.py`'s conversion); velocity is
 mapped to MIDI's `[1,127]` range with a floor of 1 (a note-on at
 velocity 0 is treated by some players as a note-off, so quiet-but-

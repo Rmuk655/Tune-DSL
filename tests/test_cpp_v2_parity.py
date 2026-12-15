@@ -72,6 +72,11 @@ def assert_parity(result, tmp_path, cpp_src=None):
 KIT_ALL = "instrument d = kit\npattern b {\n" + "".join(
     f"  hit {name} : 1/2\n" for name in sorted(KIT_PIECES)) + "}\nplay d b\n"
 
+# every tabla stroke on a tuned kit, at three velocities, overlapping rings
+TABLA = ("na", "tin", "tun", "ge", "ka", "dha", "dhin")
+KIT_TABLA_TUNED = "tempo 132\ninstrument d = kit tune C4 gain 0.8\npattern b {\n" + "".join(
+    f"  hit {name} : 1/4 @ {v}\n" for name in TABLA for v in (0.3, 0.7, 1.0)) + "}\nplay d b\n"
+
 FEATURES = {
     "slide": "instrument a = saw\npattern m { note C4 : 1  slide G4 : 1  slide C3 : 1/2  slide A4 : 3 }\n"
              "play a m\n",
@@ -82,6 +87,7 @@ FEATURES = {
     "envelope_clamped": "instrument a = pulse envelope 2 2\npattern m { note A3 : 1/8  note C4 : 1 }\n"
                         "play a m\n",
     "kit_all_pieces": KIT_ALL,
+    "kit_tabla_tuned": KIT_TABLA_TUNED,
     "kit_velocity_gain": "instrument d = kit gain 0.6\ninstrument s = sine\n"
                          "pattern b { hit [kick, hihat] : 1/2 @ 0.5  hit [snare, crash] : 1/2 @ 0.9 }\n"
                          "pattern m { note C4 : 1 }\nplay d b\nplay s m\n",

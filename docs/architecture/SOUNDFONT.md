@@ -48,9 +48,11 @@ never played take no channel.
   many tracks per instrument (30 for `kangal_irandal_full.tune`, which has
   6 instruments). All tracks of one instrument share its channel and
   name, so a DAW can merge them. With no plays, one conductor-only track.
-- Every kit uses channel 9, which holds one drum kit at a time: two
-  played kits with different `program` values raise `MidiExportError`
-  (and `Sf2RenderError` in the SoundFont renderer).
+- Kits with the program of the first played kit share channel 9. A kit
+  with another `program` takes the next free channel and selects the GM2
+  rhythm bank there (CC0 120, CC32 0, then the program change); the
+  SoundFont renderer sets that channel to drum mode. Files whose kits all
+  share one program export and render exactly as before.
 - A tempo below about 3.58 bpm (FF51 holds microseconds per quarter in 3
   bytes) or a time-signature numerator above 255 (FF58 holds it in one
   byte) raises `MidiExportError`.
@@ -153,14 +155,14 @@ spectral peaks of each class (medians over takes 01-12).
 | Kit stroke | Dataset class | Evidence | Confidence |
 |---|---|---|---|
 | `na` | Na | rim stroke: 84 % of the energy above 450 Hz, a 752 Hz mode, -20 dB after 220 ms, no bayan | high |
-| `tin` | Tin | the class of the same name; dayan ring at 308 Hz with partials 532/796/1052 Hz, -20 dB after 100 ms (shorter than the synth's `tin`) | medium |
+| `tin` | N | rings like Tin at 306 Hz, and the ring is its strongest 200-1000 Hz mode in 10 of 12 takes. In Tin the 532/797/1052 Hz partials lead in 9 of 12 takes, so a C4 `tin` peaked at 449 or 673 Hz | medium |
 | `tun` | Di | 96 % of the energy in one 285-310 Hz ring, the longest decay (-20 dB after 480 ms): the open centre stroke. The dataset's Tu is a short (90 ms) 774 Hz stroke, spectrally close to Na, so it is not used | medium |
 | `ge` | Ge | 95 % of the energy below 150 Hz, bayan at 100-110 Hz, rings 470 ms | high |
 | `ka` | Ka | closed slap: broadband, -20 dB after 50 ms | high |
 | `dha` | Da | bayan (60 % below 150 Hz, 110 Hz) plus the Na rim mode at 754 Hz: na + ge in one recording | high |
 | `dhin` | Dh | bayan (79 % below 150 Hz) plus the open dayan ring at 287-297 Hz: tin/tun + ge | medium-high |
 
-N, T, Ta, Ti and Tr have no kit stroke (N rings like Tin at 306 Hz;
+Tin, T, Ta, Ti and Tr have no kit stroke (Tin: see `tin` above;
 T, Ta, Ti and Tr are short closed dayan strokes, 30-90 ms). No stroke
 needs the two-class mix (`STROKE_LAYERS` allows dayan + bayan layers).
 The mridangam strokes (`tha`, `thom`, `nam`, `dheem`, `chapu`) are not
@@ -223,14 +225,14 @@ na about 2.2 s, ka 1.7 s.
 Sessions and takes. Every take is measured once (`take_info`): loudness
 (RMS of the first 50 ms), strike transient (RMS of the first 10 ms),
 brightness (spectral centroid of the first 100 ms), ring pitch,
-full-scale (clipped) samples. In every class but Tin the takes come
+full-scale (clipped) samples. In every class but Tin and N the takes come
 from two recording sessions: takes 01-05 and 06-12 differ by 7-13 dB in
 level (split where the sorted levels jump by more than 6 dB) and by
 their dayan tuning. Left out (`ok = False`): takes with more than 4
 clipped samples (Na 06-12 and Di 06-12 clip, 12-258 samples each) and,
-for the open strokes, takes whose ring is not the strongest 200-400 Hz
-mode by 3 dB (Tin 01, 04, 10, 11, 12, where the 328 Hz mode competes;
-Dh 10). A stroke plays one session at every tune (`take_pool`): the
+for the open strokes, takes whose ring is not the strongest 200-1000 Hz
+mode by 3 dB (N 01 and 10, where a 545 Hz mode competes; Dh 08 and
+10-12, where 531/787 Hz modes compete). A stroke plays one session at every tune (`take_pool`): the
 usable session with the most takes, ties to the medoid's (24-band log
 spectrum). Before, a ringing class played the session whose ring was
 closest to the tune: `dha` and `dhin` switched sessions at a tune of
@@ -245,12 +247,12 @@ fix_decay covers.
 | Class | Sessions (ring) | Pool (every tune, soft to hard) |
 |---|---|---|
 | Na | 01-05 (286 Hz), 06-12 (311 Hz, clipped) | 01, 03, 02, 04, 05 |
-| Tin | 01-12 (306.7-308.6 Hz) | 09, 06, 05, 03, 02, 07, 08 |
+| N (`tin`) | 01-12 (306 Hz) | 09, 04, 08, 11, 03, 02, 12, 07, 06, 05 |
 | Di (`tun`) | 01-05 (284.7 Hz), 06-12 (310 Hz, clipped) | 04, 05, 02, 03, 01 |
 | Ge | 01-05, 06-12 | 08, 11, 12, 10, 06, 07, 09 |
 | Ka | 01-05, 06-12 | 12, 07, 09, 10, 06, 08, 11 |
 | Da (`dha`) | 01-05 (286.7 Hz), 06-12 (296.2 Hz) | 10, 07, 08, 06, 09, 12, 11 |
-| Dh (`dhin`) | 01-05 (287 Hz), 06-12 (297 Hz) | 12, 11, 07, 06, 09, 08 (no 10) |
+| Dh (`dhin`) | 01-05 (287 Hz), 06-12 (297 Hz) | 03, 02, 01, 04, 05 |
 
 Velocity layers. Inside the pool the takes are sorted soft to hard by
 z(strike transient) + z(loudness): the recording gain is fixed within a
@@ -287,10 +289,16 @@ the cap, which lifts all three bands alike (+0.8 to +0.9 dB).
 Pitch. The record says C#, but the dayan's ring (peak 270-320 Hz,
 50-350 ms after the onset) measures 284.6-310 Hz depending on the
 session. Each take of a ringing class is shifted by `tune / its own
-ring`: Tin, Di and Dh by the fundamental; Na and Da by their rim mode
-divided by 2.63 (`RIM_RATIO`: the rim mode sits at 2.62-2.64 times the
-fundamental in both sessions, Da/Dh 754/287 Hz and 779/297 Hz, Na/Di
-818/310 Hz). Ge and Ka (bayan) use 307 Hz (`DATASET_TUNE_HZ`, the
+ring`: N, Di and Dh by the fundamental. Na and Da are measured on their
+rim mode (2.63 times the fundamental, `RIM_RATIO`: 2.62-2.64 in both
+sessions, Da/Dh 754/287 Hz and 779/297 Hz, Na/Di 818/310 Hz). The rim
+mode is their strongest partial by 13-38 dB, so it is shifted to the
+octave of the tune nearest its recorded pitch (`mode_target`, a shift
+of at most +-6 semitones): at C4 to 1046 Hz, at G3 to 784 Hz. Before,
+it went to 2.63 times the tune, so a C4 `na` peaked at 688 Hz (F5).
+`test_dominant_partial_is_the_written_pitch` holds the strongest
+partial of `na`, `tin`, `tun`, `dha` and `dhin` within 1 semitone of
+the written pitch class from G3 to A4. Ge and Ka (bayan) use 307 Hz (`DATASET_TUNE_HZ`, the
 median ring of N and Tin), as the synth's bass head follows `tune`.
 The ring drifts over a hit (Tin: 304 Hz in the first 250 ms, 307-309 Hz
 later), and the shift and fix_decay change which part of it a fixed
@@ -308,6 +316,9 @@ mode, 50-350 ms after the onset, every take of every band):
 | `tin` | A4 | | 0.0 .. +0.1 |
 | `tun`, `dhin` | A3-A4 | within +-3.4 | 0.0 .. +0.3 |
 | `na`, `dha` (rim / 2.63) | A3-A4 | within +-3.4 | -0.1 .. 0.0 |
+
+(The `tin` rows and the `tin` figures below were measured on the Tin
+class, before `tin` moved to N.)
 
 Every Tin take also carries a 1.06x mode (326 Hz in the recording)
 that is stronger than the ring in its first 250 ms and then fades. At
@@ -481,6 +492,86 @@ prints one line (`note: tabla samples not installed ...`) and plays the
 GM notes, the output before this feature. Programs without tabla
 strokes, the MIDI export and the python/cpp/mlir synth backends are not
 affected.
+
+Synth strokes measured on these takes. The python/cpp/mlir tabla strokes
+(`indian_kit.INDIAN_KIT`) are built from the same recordings (round 9,
+C#4, median over the takes at velocity 0.1/0.5/0.9):
+
+| Stroke | Above 2 kHz, first 10 ms (rec / synth before / after) | Dominant mode, T60 | Attack peaks (x tune) |
+|---|---|---|---|
+| `na` | 31 % / 0.4 % / 31 % | rim 2 x T, 0.79 s | 4.75-9.22 |
+| `tin` | 9.2 % / 0.6 % / 9.2 % | T, 1.83 s; 1.783 T, 1.3 s | 8.88-12.6 |
+| `tun` | 7.6 % / 0.6 % / 7.5 % | T, 3.0 s | 4.48-10.65 |
+| `ge` | 2.1 % / 0.1 % / 2.1 % | bayan 0.351 to 0.324 T (bends down), 3.1 s | 4.69-9.26 |
+| `ka` | 13.4 % / 66 % / 13.4 % | bayan 0.495 T, 0.7 s | 5.62-10.59 |
+| `dha` | 9.8 % / 0.3 % / 9.8 % | rim 2 x T, 0.91 s; bayan 0.267 to 0.249 T, 3.1 s | 4.79-8.18 |
+| `dhin` | 9.3 % / 0.5 % / 9.3 % | bayan 0.382 to 0.357 T, 1.7 s; T, 2.5 s | 4.5-10.74 |
+
+The attack is a set of partials at the recordings' 0-30 ms spectral peaks
+(1.2-3.5 kHz at C#4, nothing strong above 4 kHz), decaying at the
+recordings' high-band T60 (0.15-0.4 s), with one gain fitted per stroke
+to the share above 2 kHz. A short bass-head partial (`na`, `tun`)
+sets the crest (peak to loudness) to the recordings'. Tests:
+`tests/test_indian_kit.py` (`RECORDED`).
+
+Round 11 fits `na` and `ka` to three more measures on the same takes:
+the time the fitted decay takes to fall 20 dB (`tabla_samples.decay_time`),
+the 500-1000 Hz share of the first 250 ms and the crest of the first
+0.4 s (peak to RMS):
+
+| Stroke | -20 dB time (rec / before / after) | 500-1000 Hz share | Crest (dB) |
+|---|---|---|---|
+| `na` | 0.73 s / 0.26 s / 0.73 s | 78 % / 49 % / 78 % | 19.8 / 20.3 / 19.8 |
+| `ka` | 0.25 s / 0.21 s / 0.24 s | 24 % / 0.2 % / 24 % | 24.9 / 22.4 / 24.8 |
+
+`na` keeps its rim mode (2 x T, 0.79 s) dominant; the tail is carried by
+a quiet 3.4 s bass-head mode at 0.39 T and the 1.345 T and 3.376 T
+modes, and the attack partials now decay in 44 ms. The voice is 1.8 s
+long (was 1.0 s) so the tail is at least 50 dB down where it is cut.
+`ka` gets a 500-1000 Hz body (1.55, 1.76, 2.52 T, 0.12 s) plus a 1.2 s
+ring at 2.52 T: the recordings keep 10 %, 9 % and 18 % of the energy in
+that band at 30-100, 100-200 and 200-400 ms, the synth 10 %, 8 % and
+19 %. Its thump is gone (the crest was 2.5 dB short), its attack
+partials decay in 12 ms and its low dayan modes are quieter. The other
+five strokes are unchanged. Tests: `RECORDED_BODY` in the same file.
+
+Round 12 measures the share of each window's energy in one band at
+30-100, 100-200 and 200-400 ms (same takes, median over 3 takes x 3
+velocity bands; `ka` matches its recordings within 4 % this way). A
+change was kept only if its gap shrank, the stroke's targets above
+held, and the Kangal Irandal cpp render's S (score/100 + chroma + 0.5
+x loudness) did not fall: it stayed 2.075 (score 88.2, chroma 0.825,
+loudness 0.735) after each stroke. A louder or longer ring on `na`'s
+1.345 T or `dha`'s 2.676 T mode would close more of the gap but makes
+that mode the whole-voice spectral peak, which fails the dominant-mode
+test; the kept values leave the 2 T mode on top by 3.3 dB (`na`) and
+2.7 dB (`dha`) at C#4, D4 and A3.
+
+| Stroke | Band | Recordings (30-100 / 100-200 / 200-400 ms) | Before | After | Change |
+|---|---|---|---|---|---|
+| `na` | below 200 Hz | 0.8 / 1.4 / 4.9 % | 4.5 / 12.6 / 41.0 % | 0.7 / 2.4 / 11.4 % | bass-head mode 0.148 to 0.05, 3.4 to 6.2 s |
+| `na` | 200-500 Hz | 3.5 / 3.2 / 11.9 % | 2.3 / 2.2 / 2.4 % | 3.0 / 3.6 / 7.1 % | 1.345 T 0.05 to 0.08 |
+| `na` | 500-1000 Hz | 94.4 / 92.3 / 78.9 % | 93.0 / 85.1 / 56.4 % | 96.2 / 93.9 / 81.4 % | |
+| `dha` | below 200 Hz | 58.6 / 64.4 / 80.0 % | 38.3 / 60.4 / 85.0 % | 42.2 / 62.8 / 84.8 % | |
+| `dha` | 500-1000 Hz | 35.7 / 32.4 / 18.3 % | 56.6 / 36.5 / 13.0 % | 52.2 / 34.0 / 13.3 % | 2.676 T 0.6 to 0.3, 0.82 to 1.25 s |
+| `tin` | 500-1000 Hz | 13.2 / 4.9 / 3.8 % | 9.9 / 5.7 / 2.8 % | 11.0 / 5.7 / 3.5 % | 2.643 T 0.4 to 0.5, 0.9 to 0.6 s; 3.575 T 0.056 to 0.15, 0.9 to 2.0 s |
+| `dhin` | 200-500 Hz | 5.9 / 6.2 / 15.7 % | 10.9 / 13.1 / 17.4 % | 7.9 / 10.2 / 15.3 % | glide amp 1.0 to 1.25, 1.7 to 1.5 s; attack partials x1.25 |
+| `tun` | above 1 kHz | 0.5 / 0.3 / 0.1 % | 14.2 / 1.6 / 0.1 % | 0.3 / 0.1 / 0.0 % | attack partials 0.4 to 0.07 s, x1.3; thump 3.206 to 2.6 |
+
+The other targets (recordings / before / after): `na` -20 dB time
+0.729 / 0.727 / 0.731 s, crest 19.8 / 19.8 / 20.0 dB, 500-1000 Hz share
+of the first 250 ms 77.6 / 77.5 / 81.2 %, above 2 kHz in the first
+10 ms 30.9 / 31.1 / 32.3 %, rim T60 0.79 s unchanged. `dha`: rim T60
+0.91 s unchanged (its decay could not be lengthened without moving the
+T60), above 2 kHz 9.8 / 9.7 / 10.8 %, crest 13.7 / 13.5 / 13.6 dB.
+`tin`: T60 1.83 s unchanged, above 2 kHz 9.2 / 9.2 / 8.9 %, -20 dB time
+0.560 / 0.575 / 0.578 s; its 100-200 ms share stays 5.7 %. `dhin`: T60
+2.5 s unchanged, above 2 kHz 9.3 / 9.3 / 9.5 %, crest 12.4 / 11.5 /
+11.8 dB, -20 dB time 0.697 / 0.644 / 0.595 s (the one measure that
+moved away), bayan decay now 1.5 s (the round 9 table says 1.7).
+`tun`: T60 3.0 s unchanged, above 2 kHz 7.6 / 7.2 / 7.9 %, crest (peak
+to RMS, 0.4 s) 15.8 / 16.8 / 17.1 dB. Tests: `RECORDED_WINDOWS` in
+`tests/test_indian_kit.py`.
 
 ### 4.3 Mridangam strokes
 

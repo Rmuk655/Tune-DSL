@@ -167,6 +167,7 @@ def test_transcribe_stems_drums_and_gains():
     assert "instrument drums = kit" in text and "hit " in text
     compiled = analyze(parse(text))
     assert te.drum_prf(ref, te.drum_ground_truth(compiled), classes=False)[2] >= 0.8
+    assert compiled.tracks is not None
     assert any(t.instrument == "bass" for t in compiled.tracks)
 
 

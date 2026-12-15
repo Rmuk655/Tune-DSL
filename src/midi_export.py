@@ -14,7 +14,9 @@ Layout:
     and every time signature (FF58, always including the 4/4 default);
   - every track carries its instrument name (FF03);
   - one MIDI channel per instrument, in declaration order, 0..15 with
-    channel 9 skipped; a `kit` instrument uses channel 9 (GM channel 10);
+    channel 9 skipped; a `kit` instrument uses channel 9 (GM channel 10),
+    except a kit whose program differs from the first kit's: it takes a
+    free channel and selects the GM2 rhythm bank (CC0 120, CC32 0) there;
   - at tick 0 a track sends program change / CC7 (volume) / CC10 (pan)
     only for the instrument options the source actually sets
     (`program`, `gain` != 1, `pan` != 0), so legacy files stay minimal.
@@ -27,6 +29,13 @@ is ignored for the same reason. This is an inherent property of the MIDI format,
 not a bug: a MIDI file is a performance/score representation, not a
 rendered audio signal. `slide` exports as a plain note at its target
 pitch.
+
+Scoped effects (`play ... with`, `pattern ... with`, `Track.effects`) are
+left out too, so a scoped play exports exactly as the same play without
+`with`. Mapping one of them to a controller (e.g. lowpass to CC74) would
+not stay scoped: a channel belongs to an instrument, and its controllers
+would also change the other plays of that instrument sounding at the
+same time.
 
 Vibrato and bend curves export as pitch-bend messages, sampled every
 10 ms over the note and reset to center at its note-off. A channel that
@@ -53,6 +62,9 @@ from semantic import (SemanticResult, is_rest, has_pitch_mod, pitch_offset_semis
 PPQ = 480  # ticks per quarter note (= ticks per beat, by Tune's convention)
 RAMP_STEPS_PER_BEAT = 4  # tempo ramp staircase: one tempo event per 1/16 note
 DRUM_CHANNEL = 9  # GM channel 10, 0-based
+# Bank-select MSB of the GM2 rhythm bank: a kit on a channel other than 9
+# (a second kit program) selects it before its program change.
+DRUM_BANK_MSB = 120
 DRUM_NOTE_BEATS = 0.25  # drum note-off after min(duration, 1/4 beat)
 BEND_STEP_SEC = 0.01    # pitch-bend sampling step for vibrato / bend curves
 BEND_CENTER = 8192
@@ -61,6 +73,7 @@ BEND_CENTER = 8192
 def bend_ranges(result: SemanticResult) -> dict:
     """instrument -> pitch-bend range in whole semitones (at least 2), for
     instruments with any vibrato / bend note."""
+    assert result.tracks is not None  # SemanticResult.__post_init__ fills it
     out = {}
     for track in result.tracks:
         for ev in track.events:
@@ -116,26 +129,33 @@ def cc10_pan(pan: float) -> int:
 def assign_channels(result: SemanticResult) -> dict:
     """{instrument: 0-based MIDI channel}. Melodic instruments get 0..15
     in declaration order, skipping 9; a kit gets 9. Only instruments that
-    are actually played take a channel. Shared with sf2_render."""
+    are actually played take a channel. Kits with the program of the first
+    played kit share channel 9; a kit with another program takes the next
+    free channel (shared by every kit with that program) and plays from the
+    rhythm bank there (DRUM_BANK_MSB, set in _setup_messages). Shared with
+    sf2_render."""
+    assert result.tracks is not None and result.instrument_info is not None  # SemanticResult.__post_init__ fills it
     played = {t.instrument for t in result.tracks}
     channels = {}
     free = [c for c in range(16) if c != DRUM_CHANNEL]
     # instrument_info is in declaration order; plays of an undeclared
     # name cannot reach here (semantic rejects them), but stay total
     names = list(result.instrument_info) + sorted(played - set(result.instrument_info))
-    kit = None  # first played kit: every kit shares channel 9, so one program
+    kit_channel = {}  # kit program -> channel; the first played kit gets 9
     for name in names:
         if name not in played:
             continue
         info = result.instrument_info.get(name)
         if info is not None and info.is_drums:
-            if kit is not None and kit.program != info.program:
-                raise MidiExportError(
-                    f"kits {kit.name!r} and {name!r} set different programs, but every "
-                    f"kit plays on MIDI channel 10, which holds one drum kit at a time; "
-                    f"give them the same program")
-            kit = kit or info
-            channels[name] = DRUM_CHANNEL
+            if not kit_channel:
+                kit_channel[info.program] = DRUM_CHANNEL
+            elif info.program not in kit_channel:
+                if not free:
+                    raise MidiExportError(
+                        f"too many channels for MIDI: kit {name!r} has its own program "
+                        f"and needs a free channel, but all 16 are taken")
+                kit_channel[info.program] = free.pop(0)
+            channels[name] = kit_channel[info.program]
         elif free:
             channels[name] = free.pop(0)
         else:
@@ -234,6 +254,7 @@ def _ramp_staircase(tempo_map, tp, ppq: int):
 
 
 def _conductor_messages(result: SemanticResult, ppq: int):
+    assert result.tempo_map is not None and result.time_sigs is not None  # SemanticResult.__post_init__ fills it
     msgs = []
     for tp in result.tempo_map:
         if tp.ramp_to is not None:
@@ -265,6 +286,9 @@ def _setup_messages(info, channel: int, bend_range=None):
             msgs.append((0, 0, bytes([0xB0 | channel, cc, val])))
     if info is None:
         return msgs
+    if info.is_drums and channel != DRUM_CHANNEL:
+        msgs.append((0, 0, bytes([0xB0 | channel, 0, DRUM_BANK_MSB])))
+        msgs.append((0, 0, bytes([0xB0 | channel, 32, 0])))
     if info.program is not None:
         msgs.append((0, 0, bytes([0xC0 | channel, max(0, min(127, info.program - 1))])))
     if info.gain != 1.0:
@@ -301,6 +325,7 @@ def export_midi(result: SemanticResult, path: str, ppq: int = PPQ):
     with the tempo map and time signatures on the first track."""
     channels = assign_channels(result)
     ranges = bend_ranges(result)
+    assert result.tracks is not None and result.instrument_info is not None  # SemanticResult.__post_init__ fills it
     chunks = []
     for i, track in enumerate(result.tracks):
         info = result.instrument_info.get(track.instrument)

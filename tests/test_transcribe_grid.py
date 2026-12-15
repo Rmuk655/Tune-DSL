@@ -47,10 +47,12 @@ def test_constant_grid_takes_the_middle_of_tied_tempos(monkeypatch):
     tracked = np.arange(0, len(env) - 1, 60.0 / 100 * FPS)
     monkeypatch.setattr(tp, "CONST_GRID_TIES", True)
     frames = tp._constant_grid(env, 100.0, tracked)
+    assert frames is not None
     bpm = 60.0 * FPS / np.diff(frames).mean()
     assert abs(bpm / 100.0 - 1) < 0.0006, bpm
     monkeypatch.setattr(tp, "CONST_GRID_TIES", False)
     frames = tp._constant_grid(env, 100.0, tracked)
+    assert frames is not None
     assert abs(60.0 * FPS / np.diff(frames).mean() / 100.0 - 1) > 0.001
 
 
@@ -71,8 +73,10 @@ def test_merge_mono_splits_joins_tremolo_pulses_only(monkeypatch):
     notes = [tp.RawNote(0.25 * k, 0.25 * k + 0.22, 69, 0.5) for k in range(4)]
     assert len(tp._merge_mono_splits(y, SR, notes)) == 4
     # same pitch 400 ms apart with no dip (a decaying re-attack): over
-    # MONO_MERGE_MAX, kept
-    y = _tone(1.6)
+    # MONO_MERGE_MAX, kept (a constant level over the split would be one
+    # held note: MONO_MERGE_RISE joins that)
+    t = np.arange(int(0.4 * SR)) / SR
+    y = np.tile(_tone(0.4) * np.exp(-t / 0.12), 4)
     notes = [tp.RawNote(0.4 * k, 0.4 * (k + 1), 69, 0.5) for k in range(4)]
     assert len(tp._merge_mono_splits(y, SR, notes)) == 4
     # different pitches are never merged

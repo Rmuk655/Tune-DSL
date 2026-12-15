@@ -33,7 +33,8 @@ cached:
      up, which shortens the voice;
   4. resample to the render rate and pitch-shift in one band-limited
      FFT resample: shifting by ratio r = tune / ring Hz (the take's
-     measured ring, or DATASET_TUNE_HZ for the bayan classes) plays the
+     measured ring, or DATASET_TUNE_HZ for the bayan classes; a rim
+     stroke's mode goes to the octave of tune nearest it) plays the
      take r times faster, so the length scales by 1/r (a tape-speed
      shift); past DECAY_SHIFT_ST semitones fix_decay maps the envelope
      back to the recording's. The voice is then cut where it reaches
@@ -48,7 +49,7 @@ Takes (take_info, take_pool, band_takes): every take is measured once
 dataset's takes come from two recording sessions per class (a level jump
 of 7-13 dB between takes 01-05 and 06-12, with different dayan tunings);
 takes with clipped samples and, for the open strokes, takes whose ring
-is not the strongest 200-400 Hz mode are left out. A stroke plays one
+is not the strongest 200-1000 Hz mode are left out. A stroke plays one
 session at every tune (the usable one with the most takes), so its
 timbre does not jump as the tune crosses between sessions. Its takes,
 sorted soft to hard by strike strength (z-scored 10 ms transient plus
@@ -90,15 +91,21 @@ DATASET_TUNE_HZ = 307.0
 # RIM_RATIO times the fundamental in both sessions (Da/Dh 754/287 and
 # 779/297 Hz, Na/Di 818/310 Hz: 2.62-2.64).
 RIM_RATIO = 2.63
+# The rim mode is these strokes' strongest partial by 13-38 dB (the
+# fundamental is barely heard), so it carries the written pitch: it is
+# placed on the octave of the written note nearest its recorded pitch
+# (mode_target), which keeps the shift within +-6 semitones. Before, it
+# went to tune * RIM_RATIO, so a C4 na peaked at 688 Hz (F5).
 RING_BANDS = {
-    "Tin": (270.0, 320.0, 1.0),
+    "N":   (270.0, 320.0, 1.0),
     "Di":  (270.0, 320.0, 1.0),
     "Dh":  (270.0, 320.0, 1.0),
     "Na":  (600.0, 900.0, RIM_RATIO),
     "Da":  (600.0, 900.0, RIM_RATIO),
 }
 _FUNDAMENTAL = 1.0
-MODE_MARGIN_DB = 3.0     # an open stroke's ring must beat other 200-400 Hz modes by this
+MODE_MARGIN_DB = 3.0     # an open stroke's ring must beat its other modes by this ...
+OPEN_MODE_BAND = (200.0, 1000.0)  # ... anywhere in this band (Hz, in the recording)
 CLIP_LIMIT = 4           # takes with more full-scale samples are left out
 SESSION_GAP_DB = 6.0     # a level jump this large between takes starts a new session
 TRIM_DB = 3.0            # largest gain trim toward the pool's median loudness
@@ -115,11 +122,14 @@ TAIL_MAX_T60 = 3.0       # no continued partial rings longer than this (60 dB)
 # mode (754 Hz) over the bayan (110 Hz), i.e. dha; Dh is the open dayan
 # fundamental (287 Hz) over the bayan, i.e. dhin; Di is a pure
 # fundamental with the longest ring, i.e. tun (the dataset's Tu is a
-# short 774 Hz stroke, closer to na). A stroke with no clean class could
-# mix two (dayan + bayan) here; none needs it.
+# short 774 Hz stroke, closer to na). tin plays N, which rings like Tin
+# at 306 Hz, but its ring is the strongest partial of 200-1000 Hz in 10
+# of 12 takes, where the dataset's Tin class is led by its 532, 797 or
+# 1052 Hz mode in 9 of 12 (a C4 tin peaked at 449 or 673 Hz). A stroke
+# with no clean class could mix two (dayan + bayan) here; none needs it.
 STROKE_LAYERS = {
     "na":   (("Na", 1.0),),
-    "tin":  (("Tin", 1.0),),
+    "tin":  (("N", 1.0),),
     "tun":  (("Di", 1.0),),
     "ge":   (("Ge", 1.0),),
     "ka":   (("Ka", 1.0),),
@@ -605,30 +615,51 @@ def take_info(cls: str, take: int, sample_dir=None) -> dict:
         hz, db = _peak(spec, freqs, lo, hi)
         info["ring"] = hz / mode
         if mode == _FUNDAMENTAL:
-            # the ring must be the strongest mode of 200-400 Hz (Tin's
-            # 328 Hz mode beats its 308 Hz ring in some takes)
-            other = (freqs > 200.0) & (freqs < 400.0) & (np.abs(freqs - hz) > 0.03 * hz)
+            # the ring must be the strongest mode of OPEN_MODE_BAND (it
+            # was 200-400 Hz): N's 545 Hz mode beats its 306 Hz ring in
+            # two takes, Dh's 531 and 787 Hz modes in takes 10-12; such a
+            # take's voice peaks off the written pitch
+            other = ((freqs > OPEN_MODE_BAND[0]) & (freqs < OPEN_MODE_BAND[1])
+                     & (np.abs(freqs - hz) > 0.03 * hz))
             if 20.0 * np.log10(np.max(spec[other]) + 1e-12) > db - MODE_MARGIN_DB:
                 info["ok"] = False
     _info_cache[key] = info
     return info
 
 
-def _voice_ring(y: np.ndarray, rate: int, cls: str, tune: float):
-    """The ring of a voice meant to ring at `tune`, measured as take_info
-    measures a take (strongest bin of the RING_BANDS mode in the 50-350 ms
-    window, divided by the mode ratio) but only within RING_SEARCH of the
-    target, so a competing mode (tin's, 6.5 % above the ring) is never
-    taken for it. None if the peak sits on the search edge."""
-    _, _, mode = RING_BANDS[cls]
+def mode_target(cls: str, tune: float, mode_hz: float) -> float:
+    """Where the pitched mode (RING_BANDS) of a take, recorded at mode_hz,
+    is played for a written tune: the open strokes' ring on the tune
+    itself; a rim mode on the octave of the tune nearest mode_hz."""
+    if RING_BANDS[cls][2] == _FUNDAMENTAL:
+        return tune
+    return tune * 2.0 ** round(np.log2(mode_hz / tune))
+
+
+def shift_ratio(cls: str, take: int, tune: float, sample_dir=None) -> float:
+    """Tape-speed ratio that pitches a take for a written tune (before the
+    one correction stroke_voice measures on the voice)."""
+    ring = take_info(cls, take, sample_dir)["ring"]
+    if ring is None:
+        return tune / DATASET_TUNE_HZ
+    mode_hz = ring * RING_BANDS[cls][2]
+    return mode_target(cls, tune, mode_hz) / mode_hz
+
+
+def _voice_ring(y: np.ndarray, rate: int, target: float):
+    """The pitched mode of a voice meant to sound it at `target` Hz,
+    measured as take_info measures a take (strongest bin in the 50-350 ms
+    window) but only within RING_SEARCH of the target, so a competing mode
+    (tin's, 6.5 % above the ring) is never taken for it. None if the peak
+    sits on the search edge."""
     seg = y[int(_RING_WIN[0] * rate):int(_RING_WIN[1] * rate)]
     if len(seg) < int(0.05 * rate):
         return None
     spec, freqs = _spectrum(seg, rate)
-    lo, hi = tune * mode / RING_SEARCH, tune * mode * RING_SEARCH
+    lo, hi = target / RING_SEARCH, target * RING_SEARCH
     hz, _ = _peak(spec, freqs, lo, hi)
     edge = 2 * (freqs[1] - freqs[0])
-    return hz / mode if lo + edge < hz < hi - edge else None
+    return hz if lo + edge < hz < hi - edge else None
 
 
 def sessions(cls: str, sample_dir=None) -> tuple:
@@ -718,10 +749,9 @@ def stroke_voice(stroke: str, sample_rate: int, tune_hz=None, hit_index: int = 0
         return _voice_cache[key]
     parts, gains = [], []
     for cls, weight, take, pool in picks:
-        ring = take_info(cls, take, sample_dir)["ring"] or DATASET_TUNE_HZ
         x, rate = read_take(take_path(cls, take, sample_dir))
         y0 = trim(x, rate, fade=False)
-        ratio = tune / ring
+        ratio = shift_ratio(cls, take, tune, sample_dir)
         # a shift up past DECAY_SHIFT_ST shortens the voice by 1/ratio but
         # fix_decay slows its decay only to 1/r_eff: the ring must then be
         # continued deeper (in dB, about ratio/r_eff times) and longer, so
@@ -740,9 +770,11 @@ def stroke_voice(stroke: str, sample_rate: int, tune_hz=None, hit_index: int = 0
             # the ring drifts over a hit, and the shift and fix_decay change
             # which part of it the window holds: measure the voice as it
             # plays and correct the shift (a few cents) once
-            heard = _voice_ring(y, sample_rate, cls, tune)
+            mode_hz = take_info(cls, take, sample_dir)["ring"] * RING_BANDS[cls][2]
+            target = mode_target(cls, tune, mode_hz)
+            heard = _voice_ring(y, sample_rate, target)
             if heard is not None:
-                ratio *= tune / heard
+                ratio *= target / heard
                 y = shifted(ratio)
         y = fade_out(y, sample_rate)
         gain = take_gain(cls, take, pool, sample_dir)

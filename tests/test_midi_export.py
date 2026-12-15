@@ -2,12 +2,17 @@ import sys, os
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 import shutil
+from typing import TYPE_CHECKING
+
 import pytest
 
 from parser import parse
 from semantic import analyze
 from midi_export import export_midi, freq_to_midi_note
 from pitch import pitch_to_freq
+
+if TYPE_CHECKING:
+    import mido
 
 try:
     import mido
@@ -350,11 +355,39 @@ def test_export_rejects_tempo_below_midi_range(tmp_path):
     assert not (tmp_path / "x.mid").exists()   # nothing half-written
 
 
-def test_export_rejects_kits_with_different_programs(tmp_path):
+def test_kits_with_different_programs_get_separate_channels():
+    from midi_export import assign_channels, DRUM_CHANNEL
+    src = ("instrument d = kit program 1\ninstrument e = kit program 26\n"
+           "instrument f = kit program 1\ninstrument m = sine\n"
+           "pattern h { hit kick : 1 }\npattern n { note C4 : 1 }\n"
+           "play d h\nplay e h\nplay f h\nplay m n\n")
+    ch = assign_channels(analyze(parse(src)))
+    assert ch["d"] == ch["f"] == DRUM_CHANNEL
+    assert ch["e"] not in (DRUM_CHANNEL, ch["m"])
+
+
+def test_kits_with_same_program_share_channel_9():
+    from midi_export import assign_channels, DRUM_CHANNEL
+    src = ("instrument d = kit program 26\ninstrument e = kit program 26\n"
+           "pattern h { hit kick : 1 }\nplay d h\nplay e h\n")
+    assert set(assign_channels(analyze(parse(src))).values()) == {DRUM_CHANNEL}
+
+
+@requires_mido
+def test_export_second_kit_selects_rhythm_bank(tmp_path):
     src = ("instrument d = kit program 1\ninstrument e = kit program 26\n"
            "pattern h { hit kick : 1 }\nplay d h\nplay e h\n")
-    with pytest.raises(MidiExportError, match="different programs"):
-        export_midi(analyze(parse(src)), str(tmp_path / "x.mid"))
+    path = str(tmp_path / "x.mid")
+    export_midi(analyze(parse(src)), path)
+    mid = mido.MidiFile(path)
+    d, e = mid.tracks[0], mid.tracks[1]
+    assert not any(m.type == "control_change" and m.control == 0 for m in d)
+    ce = [m for m in e if m.type in ("control_change", "program_change", "note_on")]
+    chan = ce[0].channel
+    assert chan != 9 and all(m.channel == chan for m in ce)
+    assert [(m.control, m.value) for m in ce if m.type == "control_change"][:2] == [(0, 120), (32, 0)]
+    assert [m.program for m in ce if m.type == "program_change"] == [25]
+    assert [m.note for m in ce if m.type == "note_on"] == [36]   # GM kick key
 
 
 @requires_mido

@@ -22,9 +22,16 @@ for defects:
   compile-time constant and `repeat` unrolls at compile time.
 - No functions or parameterized patterns — a `pattern` can't take
   arguments.
-- No tempo changes mid-song — `tempo` is one global value.
-- No per-instrument or per-pattern effect scoping — `effect` always
-  applies to the whole final mix.
+- No tempo change inside a pattern body. Tempo changes live in the
+  arrangement only (v2, all three backends): step changes
+  `tempo <bpm> at [bar] <pos>`, `tempo` lines inside `song`, and linear
+  ramps `accel`/`rit to <bpm> over <n> bars` or
+  `tempo A to B from bar X to bar Y` (see
+  `examples/eval/g7_tempo_change.tune`). Ramps are linear in beats; no
+  other tempo curve exists.
+- No per-pattern or per-`play` effect scoping. `effect` applies to the
+  whole final mix, or (v2, all three backends) to one instrument with
+  `effect <name> <args...> on <instrument>`.
 - No spatial audio beyond equal-power stereo `pan` (v2; all three backends).
 - No physical-modeling instrument timbres, in the core language or in
   the chord-sheet instrument presets — both use a small, fixed set of
@@ -63,18 +70,20 @@ for defects:
   [../development/DEPENDENCIES.md](../development/DEPENDENCIES.md) and
   [TEST_MATRIX.md](TEST_MATRIX.md#skip-conditions).
 
-## A Documented Sharp Edge (not currently triggerable by any example)
+## A Documented Sharp Edge (resolved 2026-12-14)
 
-- **Pattern-flattening cache is keyed by pattern name alone, not by
-  `(instrument, pattern)`** (see
+- **Resolved (2026-12-14): pattern-flattening cache keyed by pattern
+  name alone, not by `(instrument, pattern)`** (see
   [../architecture/DECISIONS.md, ARCH-005](../architecture/DECISIONS.md#arch-005-one-flattened-event-list-per-pattern-name-not-per-instrumentpattern-pair)).
-  If a future program `play`s the *same* pattern name with two
-  *different* instruments, both would use whichever instrument's
-  waveform/envelope was resolved first, rather than each instrument
-  rendering the pattern with its own settings. No shipped example or
-  test currently does this, so it hasn't been observed as an actual
-  wrong-output case — it's flagged here as a design constraint to be
-  aware of before relying on that pattern.
+  The legacy `note_events` view gave a pattern `play`ed by two
+  different instruments the first player's waveform/envelope. Rendering
+  had already used per-play `tracks` since ARCH-011; now
+  `note_events[(instrument, pattern)]` also gives each player its own
+  settings, and `note_events[pattern]` stays the first player's view
+  for older callers. `tests/test_pattern_per_instrument.py` checks one
+  pattern on two instruments on all three backends (C++ 1 LSB, MLIR
+  3 LSB, skipped without the toolchain); every bundled example renders
+  byte-identical WAVs before and after.
 
 ## Format for Filing a Future Bug
 

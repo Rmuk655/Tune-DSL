@@ -58,8 +58,10 @@ def read_wav(path):
 def test_examples_found():
     names = set(IDS)
     assert "examples/songs/kangal_irandal_full.tune" in names
+    assert "examples/songs/showcase_2026.tune" in names
     for demo in ("tempo_map", "time_sig", "ties_tuplets", "drums", "mix_pan_fx",
-                 "arrangement", "reuse_transpose", "mixing"):
+                 "arrangement", "reuse_transpose", "mixing", "param_patterns",
+                 "conditionals", "loops"):
         assert f"examples/features/{demo}.tune" in names
 
 
@@ -98,11 +100,57 @@ def test_feature_demo_cpp_renders(demo, channels, tmp_path):
 def test_feature_demos_use_their_feature():
     want = {"tempo_map": "tempo_map", "time_sig": "time", "ties_tuplets": "tuplet",
             "drums": "kit", "mix_pan_fx": "track_effects", "arrangement": "arrangement",
-            "reuse_transpose": "use", "mixing": "duck"}
+            "reuse_transpose": "use", "mixing": "duck", "scoped_effects": "track_effects"}
     for demo, feature in want.items():
         res = compile_file(os.path.join(ROOT, "examples", "features", demo + ".tune"))
+        assert res.features is not None
         assert feature in res.features, demo
-    assert "tie" in compile_file(os.path.join(ROOT, "examples", "features", "ties_tuplets.tune")).features
+    tie_features = compile_file(os.path.join(ROOT, "examples", "features", "ties_tuplets.tune")).features
+    assert tie_features is not None
+    assert "tie" in tie_features
+
+
+# -- Showcase 2026 (examples/songs/showcase_2026.tune) --
+
+SHOWCASE = os.path.join(ROOT, "examples", "songs", "showcase_2026.tune")
+
+
+def test_showcase_uses_every_new_feature():
+    from ast_nodes import InstrumentDecl, PatternDecl, IfStmt, ForStmt, RangeLit, ListLit
+
+    def walk(nodes):
+        for n in nodes:
+            yield n
+            for attr in ("body", "then_body", "else_body", "plays", "items"):
+                yield from walk(getattr(n, attr, None) or [])
+
+    src = open(SHOWCASE).read()
+    nodes = list(walk(parse(src).statements))
+    waves = {n.waveform for n in nodes if isinstance(n, InstrumentDecl)}
+    assert {"supersaw", "warmpad", "subbass", "epiano", "kit"} <= waves
+    assert any(isinstance(n, PatternDecl) and n.params for n in nodes)
+    assert any(isinstance(n, PatternDecl) and n.effects for n in nodes)
+    assert any(isinstance(n, IfStmt) and n.else_body for n in nodes)
+    loops = [n.iterable for n in nodes if isinstance(n, ForStmt)]
+    assert any(isinstance(i, RangeLit) for i in loops)
+    assert any(isinstance(i, ListLit) for i in loops)
+    assert " with " in src and "hit dha" in src
+    res = compile_file(SHOWCASE)
+    assert res.features is not None and res.tracks
+    assert {"kit", "track_effects", "arrangement", "use"} <= set(res.features)
+    end = max(ev.start_beat + ev.duration_beats for t in res.tracks for ev in t.events)
+    assert 45 <= end * 60 / 100 <= 60          # tempo 100: 45-60 s of music
+
+
+@pytest.mark.skipif(shutil.which("g++") is None or shutil.which("mlir-opt-21") is None,
+                    reason="g++ or the MLIR tools are not on PATH")
+def test_showcase_backend_parity(tmp_path, reference_render):
+    from test_cpp_v2_parity import assert_parity
+    from test_mlir_v2_parity import mlir_vs_python
+    src = open(SHOWCASE).read()
+    samples = reference_render(src)
+    assert_parity(analyze(parse(src)), tmp_path)
+    assert mlir_vs_python(tmp_path, src, samples)[1] == 0
 
 
 # -- Kangal Irandal full arrangement --
@@ -129,16 +177,20 @@ def test_kangal_full_structure():
     res = compile_file(FULL)
     # 106 bpm, then `rit to 88 over 2 bars at bar 30`: a ramp over beats
     # 116-124 (bars 30-31), 88 bpm for the held last bar
+    assert res.tempo_map is not None
     assert [(p.beat, p.bpm, p.ramp_to, p.ramp_end) for p in res.tempo_map] == [
         (0.0, 106.0, None, None), (116.0, 106.0, 88.0, 124.0), (124.0, 88.0, None, None)]
+    assert res.instrument_info is not None
     assert set(res.instrument_info) == {"drums", "bass", "gtr", "keys", "pad", "lead", "tabla"}
     # tabla: intro tihai (bar 4), chorus theka (bars 5-12), verse keherwa
     # and tihai (bars 13-20), second chorus (21-28), outro (29-32)
+    assert res.tracks is not None
     tabla = [t for t in res.tracks if t.instrument == "tabla"]
     assert [t.start_beat for t in tabla] == [12.0, 16.0, 48.0, 80.0, 112.0]
     assert all(t.events for t in tabla)
     assert res.instrument_info["tabla"].tune_hz == pitch_to_freq("C4")
     assert all(ev.drum_tune == pitch_to_freq("C4") for t in tabla for ev in t.events if ev.drum)
+    assert res.features is not None
     assert {"kit", "arrangement", "use", "tie", "pan", "reverb", "program",
             "eq", "compress", "duck", "master", "automation", "bus"} <= res.features
     # pad section curve (intro swell, verse dip, swell into chorus 2),
@@ -146,8 +198,10 @@ def test_kangal_full_structure():
     # a 3 dB ease-down over the ritardando (bar 30 to bar 32)
     assert res.instrument_info["pad"].volume and res.instrument_info["keys"].volume
     assert res.instrument_info["lead"].volume
+    assert res.master_volume is not None
     (t0, t1, v0, v1), = res.master_volume
     assert (v0, v1) == (0.0, -3.0) and t1 < res.total_sec
+    assert res.buses is not None
     assert [b.name for b in res.buses] == ["room"]
     assert {n for n, i in res.instrument_info.items() if i.sends} == {"pad", "keys", "lead", "gtr", "tabla"}
     # chorus slot placed at bars 5 and 21, an octave up; the closing
@@ -193,7 +247,10 @@ def test_kangal_full_midi(kangal_full_cli):
     assert r.returncode == 0, r.stderr
     m = mido.MidiFile(str(mid))
     names, programs = set(), {}
-    assert len(m.tracks) == len(compile_file(FULL).tracks)    # one MTrk per scheduled play
+    assert m.tracks is not None
+    full_tracks = compile_file(FULL).tracks
+    assert full_tracks is not None
+    assert len(m.tracks) == len(full_tracks)    # one MTrk per scheduled play
     for t in m.tracks:
         name = next(x.name for x in t if x.type == "track_name")
         names.add(name)

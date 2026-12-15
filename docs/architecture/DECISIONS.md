@@ -196,6 +196,32 @@ plus `play pad melody` now sounds as written. The legacy
 `note_events` view keeps the behaviour above unchanged, for callers
 that still read it.
 
+**Resolved (2026-12-14).** Every per-pattern cache is now keyed so
+that two instruments playing one pattern each get their own waveform,
+envelope and settings:
+
+- The flattening cache (`_template`, exact and float) holds
+  instrument-free template events, so it stays keyed by pattern name;
+  every instrument setting is applied per play when a track is built
+  (`_instantiate`).
+- The legacy view is built per `(instrument, pattern)` pair:
+  `note_events[(instrument, pattern)]` gives that player's events.
+  `note_events` is a `NoteEventsView` (a `dict` subclass) whose own
+  keys are still pattern names, so `note_events[pattern]`, `in`,
+  iteration and `len` behave as before (first player's view).
+  Velocity-0 notes count once per pattern in `dce_eliminated`, as
+  before.
+- The C++ and MLIR generators read `tracks` only and keep no
+  per-pattern cache (their only per-name cache, MLIR's automation
+  pieces, is keyed by instrument), so no codegen change was needed.
+
+`tests/test_pattern_per_instrument.py` plays one pattern on a sine and
+on a square with an envelope and gain: it checks the per-player
+`note_events`, each part's own timbre in the Python output, that the
+output equals the same program with the pattern duplicated under a
+second name, and C++/MLIR parity with Python. Every bundled example
+renders byte-identical WAVs before and after (Python and C++ backends).
+
 ---
 
 ## ARCH-006 — Velocity-0 dead-code elimination
@@ -374,7 +400,8 @@ quietly different (ARCH-004).
 **Consequences.** Every v1 example renders the same samples as before
 (checked against pre-change WAVs). ARCH-005 is superseded for `tracks`:
 each track uses its own instrument, while the legacy `note_events` view
-keeps the ARCH-005 behaviour. The C++ backend first embedded
+kept the ARCH-005 behaviour (until 2026-12-14, when it gained
+per-`(instrument, pattern)` keys; see ARCH-005). The C++ backend first embedded
 frequencies as `float`, so long high notes drifted a few LSB from the
 reference; it now embeds exact doubles and every parity test requires
 0 LSB (see the updates below).
@@ -496,7 +523,22 @@ instrument; (c) sampled strokes from recordings.
    partials `(head, ratio, amp, decay)` on the treble head (`T`, the
    `tune` pitch, default C#4) or the bass head (`0.4 T`), an optional
    glide (exponential approach from `r0` to `r1` of the bass pitch,
-   phase from a running sum) and optional noise (highpassed, or plain).
+   phase from a running sum) and optional noise (one-pole highpassed
+   and/or lowpassed, or plain). Since round 9 the 7 tabla strokes use
+   modes, T60s, attack band and crest measured on the recorded takes
+   (`tabla_samples`): a cluster of fast-decaying partials at the
+   recordings' 1.2-3.5 kHz attack peaks, gain fitted to the share of
+   energy above 2 kHz in the first 10 ms, a short bass-head thump, and
+   a bayan glide that bends down as recorded. Round 11 also fits `na`
+   and `ka` to the recordings' -20 dB time, 500-1000 Hz share and
+   crest: `na` gets a long quiet tail (3.4 s bass-head mode, 1.8 s
+   voice), `ka` a 500-1000 Hz body and no thump (SOUNDFONT.md §4.2).
+   Round 12 fits `na`, `dha`, `tin`, `dhin` and `tun` to the
+   recordings' band shares in the 30-100, 100-200 and 200-400 ms
+   windows (`na`'s bass-head mode is now quieter and 6.2 s, its
+   1.345 T mode louder): each change was kept only if its band gap shrank, the
+   stroke's other targets held and the Kangal Irandal render's
+   S did not fall (2.075 before and after every step).
    `kit_recipe(name, tune_hz)` turns this into absolute frequencies in
    Python floats.
 2. All backends build the voice from `kit_recipe`: `reference.kit_voice`
@@ -524,7 +566,8 @@ assets and break parity with the compiled backends.
 `semantic.py`, `reference.py`, `codegen.py`, `codegen_mlir.py`.
 
 **Consequences.** The strokes are an approximation of the real drums
-(no syahi resonance model, no finger damping); the MIDI and SoundFont
+(no syahi resonance model, no finger damping; round 9 matches the
+recordings' attack and decays per stroke, not the full spectrum); the MIDI and SoundFont
 paths lose the tuning. Each distinct tune adds a voice per stroke used
 (memory and one MLIR function each). Tests: `tests/test_indian_kit.py`.
 
@@ -694,6 +737,72 @@ ARCH-014). A reverb bus on a song's last notes adds about 1 s to the
 render. The sf2 renderer returns buses at gain 1 rather than with an
 equal-power pan. Tests: `tests/test_automation.py`.
 
+## ARCH-015a — Effects scoped to one play or pattern: a per-track chain, no new backend code
+
+**Problem.** Effects applied either to the whole mix (`effect`) or to
+every play of an instrument (`effect ... on`). A reverb on one chorus,
+or a delay on one fill, needed a copy of the instrument. Constraints:
+C++ and MLIR 0 LSB, existing programs bit-identical.
+
+**Options.** (a) clone the instrument per scoped play in semantic, so
+the backends see a new instrument; (b) put the chain on the `Track`
+(one per play) and let the backends append it to the instrument chain
+they already run per track stem; (c) an effect block inside a pattern
+body that switches effects mid-pattern.
+
+**Decision.** (b), with the syntax `play ... with <fx> <args>, ...`
+and `pattern <name> with ... { }`. Every backend already renders one
+stem per track when any instrument has effects, and runs a list of
+`(name, [float])` on it; `Track.effects` (pattern effects, then play
+effects) is appended to the instrument's list, and a non-empty
+`Track.effects` selects the per-track path like an instrument effect
+does. The effect code, the delay/reverb length rounding and the MLIR
+buffer growth are unchanged, so parity holds by construction. Effect
+values go through the same `_effect_values` checks as `effect`. A
+`with` pattern inlined by `use` gets a track of its own (see the
+update below). The SoundFont renderer gives each
+such track its own stem. On a `play`, `with` may come anywhere among
+the options: effect arguments end at the next option word (`at`,
+`transpose`, `repeat`, `@`), which an expression cannot start with
+unless parenthesized, so the split is unambiguous. Parameters and
+loop variables in effect arguments are replaced by expand.py like
+any other expression. MIDI export leaves scoped effects out, as it
+does `effect`: a controller such as CC74 is per channel, and a
+channel carries every play of the instrument, so it would not stay
+scoped.
+
+**Why not (a).** A cloned instrument would split `duck` keys, volume
+automation and MIDI channels, and every mixing feature that names an
+instrument would need a rule for clones. **Why not (c).** Effects with
+tails (delay, reverb) do not have a clean switch-off point inside one
+stem; splitting a stem mid-pattern would need new backend code.
+
+**Consequence.** Programs without `with` give the same SemanticResult
+(empty `Track.effects`) and render bit-identically. A scoped play costs
+one stem, as an instrument effect does.
+
+**Update: `use` of a `with` pattern.** This was first a semantic
+error, because a `use` merges notes into the outer track while scoped
+effects run on a whole stem. It now splits: the exact template flatten
+sends the used pattern's notes to a part keyed by (pattern, chain),
+where the chain is its `with` effects followed by those of each
+enclosing used `with` pattern; each part becomes one `Track` whose
+`effects` are that chain, then the play's pattern and play effects.
+Constraints were that every program valid before renders
+byte-identically, and that track indices (which seed humanize) stay.
+So part tracks are appended after all play tracks, in schedule order,
+then first-use order within a play; play tracks keep indices
+0..N-1, and a program without a scoped `use` has no parts, so its
+result is unchanged (checked by rendering every example on the Python
+and C++ backends before and after: identical md5). The float template
+behind the legacy `note_events` view does not split, so
+`note_events[pattern]` still lists every note. A tie may not cross a
+part boundary (the two notes would be on different tracks). The
+backends needed no change: a part is an ordinary track with a
+non-empty chain. Trade-offs: an enclosing effect runs once per track,
+so a nonlinear one (distortion) acts on each part alone rather than on
+the sum, and a part is humanized as its own track index.
+
 ## ARCH-016 — Tempo ramps: linear in beats, exact integral in semantic, MIDI staircase
 
 **Problem.** The tempo map of ARCH-011 had only step changes, so an
@@ -830,13 +939,16 @@ notes darker: energy above 4 kHz at velocity 32, piano -2.8 to
 127); drum-kit instruments are untouched. Same program, same output.
 
 1. Mapping by spectra (energy bands, decay, peaks; SOUNDFONT.md 4.2):
-   na = Na, tin = Tin, tun = Di (the dataset's Tu is a short 774 Hz
+   na = Na, tin = N (was Tin, whose 532-1052 Hz partials beat the
+   ring in 9 of 12 takes), tun = Di (the dataset's Tu is a short 774 Hz
    stroke), ge = Ge, ka = Ka, dha = Da (Na rim + bayan), dhin = Dh
    (open ring + bayan).
-2. Pitch: each take's own ring is measured (Tin, Di, Dh: the peak in
+2. Pitch: each take's own ring is measured (N, Di, Dh: the peak in
    270-320 Hz; Na, Da: the 600-900 Hz rim mode over 2.63, the ratio
    measured in both sessions) and the take is resampled by
-   `tune / ring` in one band-limited FFT resample. Tin used to ring at
+   `tune / ring` in one band-limited FFT resample. Na and Da instead
+   put the rim mode (their strongest partial) on the octave of the tune
+   nearest it, so the loudest pitch heard is the written note. Tin used to ring at
    its 324-328 Hz mode on some takes (up to +105 cents). The ring drifts
    over a hit, so the built voice's ring (50-350 ms) is measured and the
    shift corrected once: every take of tin, tun, dhin and the na/dha
@@ -890,3 +1002,79 @@ session's tuning (up to 1.5 semitones from A3 to A4), measured as no
 larger than the spread between takes.
 Mridangam stays synthetic. Tests:
 `tests/test_tabla_samples.py`.
+
+## ARCH-018 — Opt-in timbres: new waveform names, one formula in three backends
+
+**Problem.** The six oscillators (sine, square, saw, triangle, pulse,
+noise) sound thin as leads, pads and bass. Richer tones must not change
+any existing render, must stay deterministic, and must render
+identically on python, cpp and mlir.
+
+**Options.** For the syntax: (a) new waveform names; (b) a new
+instrument option (`timbre rich`) on top of a waveform; (c) layered
+instruments in the program. For detune: (a) seeded random phases;
+(b) fixed ratios and fixed start offsets. For the supersaw's aliasing:
+(a) none; (b) polyBLEP per saw under `--bandlimit`, as for `saw`.
+
+**Decision.** Syntax (a): `supersaw`, `warmpad`, `subbass` and `epiano`
+are waveform names (ids 9-12 in both code generators), so the parser is
+unchanged and a program opts in by naming one. Detune (b): each voice's
+phase is frac(raw x ratio + offset), raw being the note's unwrapped
+phase in cycles, so slide, vib and bend move all voices together and
+no seed is needed. Aliasing (b): with `--bandlimit` each supersaw saw
+subtracts `poly_blep(p, dt, idt)` with the note's dt; the others have
+no steps. The formulas are written once per backend in the same
+operation order (sin/cos/exp from libm, no fused multiply-add), so C++
+and MLIR match Python to 0 LSB. `warmpad` without an `envelope` gets
+0.3 s / 0.5 s in semantic analysis, so all backends see the same
+envelope. Misspelt names get a difflib hint.
+
+The same round adds a Nyquist guard to the kit: `kit_recipe` drops any
+partial at or above 22050 Hz (the tabla's top partial is 12.6x `tune`,
+so tunes from A6 up crossed it and folded back). The guard sits in the
+one recipe function all backends share, so they stay identical; at the
+tunes in use (C4, D4) no partial is dropped.
+
+**Consequences.** Every .tune in the repo that names no timbre renders
+the same bytes on python and cpp before and after (md5 over all
+examples and song inputs). The three non-saw timbres are not
+band-limited and a supersaw without `--bandlimit` aliases like `saw`.
+The guard assumes the 44100 Hz render rate all backends use. MIDI and
+`--renderer sf2` ignore the waveform, as before. Tests:
+`tests/test_timbres.py` (parity per timbre and backend, semantic
+errors, spectral checks, the guard).
+
+## ARCH-016b/c/d — Compile-time patterns, conditionals and loops: front-end expansion
+
+**Problem.** Writers repeat a melodic shape at several pitches and
+levels, and want small variations (an extra fill on the last pass, a
+loop over a list of roots) without copying pattern bodies by hand. The
+three backends must not change, and every existing program must render
+the same bytes.
+
+**Options.** (a) Teach the semantic pass, the C++ generator and the
+MLIR generator about parameters, `if` and `for`; (b) expand them in the
+front end, before semantic analysis, into the plain v2 syntax the
+backends already handle.
+
+**Decision.** (b). `src/expand.py` runs at the start of
+`semantic.analyze()`. It instantiates `pattern name(params)` once per
+distinct argument list (instance named like `riff(C4, 0.8)`, placed
+where the template was; unused templates vanish), keeps only the chosen
+branch of an `if`, and copies a `for` body once per value. Arguments are
+substituted as AST nodes, so `1/3` stays the exact fraction. Conditions,
+range bounds and loop lists must be compile-time constants (numbers,
+pitches, top-level lets, parameters, loop variables). Limits: instances
+nested at most 32 deep (catches recursion with changing arguments; a
+call with the same arguments is the existing "pattern cycle" error), at
+most 10000 values per loop, at most 200000 expanded statements. A
+program that uses none of the constructs is returned unchanged (the
+same object), so nothing downstream sees a difference.
+
+**Consequences.** Codegen and MLIR consume the semantic result only, so
+they are unchanged and parity holds by construction. All .tune files in
+the repo render the same bytes on python and cpp before and after (md5).
+Errors carry the source line of the construct. There are no runtime
+variables: every decision is made at compile time. Tests:
+`tests/test_compile_time.py` (parser, semantic errors, equivalence with
+hand-expanded programs, cpp and mlir parity per feature).

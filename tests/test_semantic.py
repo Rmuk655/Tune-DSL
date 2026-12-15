@@ -80,7 +80,7 @@ def test_chord_events_share_start_beat():
     for ev in events:
         assert approx(ev.start_beat, 0.0)
         assert approx(ev.duration_beats, 0.5)
-    freqs = sorted(ev.freq_hz for ev in events)
+    freqs = sorted(ev.freq_hz for ev in events if ev.freq_hz is not None)
     expected = sorted([pitch_to_freq("C4"), pitch_to_freq("E4"), pitch_to_freq("G4")])
     for a, b in zip(freqs, expected):
         assert approx(a, b)
@@ -375,6 +375,7 @@ def test_trailing_velocity_zero_note_keeps_the_timeline():
     # like a rest: the song lasts 2 beats, not 1
     r = analyze(parse("instrument s = sine\npattern p { note C4 : 1  note D4 : 1 @ 0 }\n"
                       "play s p\n"))
+    assert r.tracks is not None
     ends = [ev.start_beat + ev.duration_beats for ev in r.tracks[0].events]
     assert max(ends) == 2.0
     assert [ev.freq_hz is None for ev in r.tracks[0].events] == [False, True]
@@ -424,3 +425,96 @@ def test_huge_note_duration_is_rejected_without_overflow():
 
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
+
+
+# -- "did you mean" hints on unknown names --
+
+_DYM_BASE = "instrument lead = sine\ninstrument drums = kit\npattern beat { hit kick : 1/4 }\n"
+
+
+@pytest.mark.parametrize("src, prefix, hint", [
+    # kit pieces: the GM kit and the Indian kit
+    (_DYM_BASE + "pattern p { hit kik : 1/4 }\nplay drums p\n",
+     "unknown kit piece 'kik'", "did you mean 'kick'?"),
+    (_DYM_BASE + "pattern p { hit snar : 1/4 }\nplay drums p\n",
+     "unknown kit piece 'snar'", "did you mean 'snare'?"),
+    (_DYM_BASE + "pattern p { hit dhaa : 1/4 }\nplay drums p\n",
+     "unknown kit piece 'dhaa'", "did you mean 'dha'?"),
+    (_DYM_BASE + "play drums beat\nduck from drums kik on lead\n",
+     "unknown kit piece 'kik' in duck", "did you mean 'kick'?"),
+    # instruments
+    (_DYM_BASE + "play laed beat\n",
+     "play references undeclared instrument 'laed'", "did you mean 'lead'?"),
+    (_DYM_BASE + "section a { play drumz beat }\nsong { a }\n",
+     "play references undeclared instrument 'drumz'", "did you mean 'drums'?"),
+    (_DYM_BASE + "play drums beat\neq highpass 35 on laed\n",
+     "eq targets undeclared instrument 'laed'", "did you mean 'lead'?"),
+    (_DYM_BASE + "play drums beat\nhumanize timing 8 ms on drum\n",
+     "humanize targets undeclared instrument 'drum'", "did you mean 'drums'?"),
+    (_DYM_BASE + "play drums beat\nduck from drumz kick on lead\n",
+     "duck keys from undeclared instrument 'drumz'", "did you mean 'drums'?"),
+    (_DYM_BASE + "play drums beat\nfade in 4 beats on laed\n",
+     "fade targets undeclared instrument 'laed'", "did you mean 'lead'?"),
+    (_DYM_BASE + "play drums beat\nbus room = reverb 1.8 1.0\nsend drumz to room -8 dB\n",
+     "send from undeclared instrument 'drumz'", "did you mean 'drums'?"),
+    (_DYM_BASE + "play drums beat\nbus room = reverb 1.8 1.0\nsend drums to rom -8 dB\n",
+     "send to undeclared bus 'rom'", "did you mean 'room'?"),
+    # patterns, incl. parameterized templates
+    (_DYM_BASE + "play drums beet\n",
+     "play references undeclared pattern 'beet'", "did you mean 'beat'?"),
+    (_DYM_BASE + "pattern p { use beet }\nplay drums p\n",
+     "use references undeclared pattern 'beet'", "did you mean 'beat'?"),
+    (_DYM_BASE + "section a { play drums beet }\nsong { a }\n",
+     "play references undeclared pattern 'beet'", "did you mean 'beat'?"),
+    (_DYM_BASE + "pattern riff(x) { note x : 1/4 }\nplay lead rif\n",
+     "play references undeclared pattern 'rif'", "did you mean 'riff'?"),
+    (_DYM_BASE + "pattern riff(x) { note x : 1/4 }\nplay lead rif(C4)\n",
+     "pattern 'rif' takes no parameters, got 1", "did you mean 'riff'?"),
+    (_DYM_BASE + "pattern riff(x) { note x : 1/4 }\nplay lead riff(C4)\nplay lead rif\n",
+     "play references undeclared pattern 'rif'", "did you mean 'riff'?"),
+    # sections
+    (_DYM_BASE + "section verse { play drums beat }\nsong { vrese }\n",
+     "song references undeclared section 'vrese'", "did you mean 'verse'?"),
+    # variables
+    (_DYM_BASE + "let speed = 1\ntempo sped\nplay drums beat\n",
+     "undefined variable 'sped'", "did you mean 'speed'?"),
+    (_DYM_BASE + "pattern riff(note1) { note noet1 : 1/4 }\nplay lead riff(C4)\n",
+     "unknown pitch or variable 'noet1'", "did you mean 'note1'?"),
+    # mixing names
+    (_DYM_BASE + "play drums beat\nmaster popp\n",
+     "unknown master preset 'popp'", "did you mean 'pop'?"),
+])
+def test_unknown_name_did_you_mean(src, prefix, hint):
+    with pytest.raises(SemanticError) as e:
+        analyze(parse(src))
+    msg = str(e.value)
+    assert prefix in msg and hint in msg, msg
+    assert msg.index(prefix) < msg.index(hint)
+
+
+@pytest.mark.parametrize("src", [
+    _DYM_BASE + "pattern p { hit zzzzzz : 1/4 }\nplay drums p\n",
+    _DYM_BASE + "play qqqqq beat\n",
+    _DYM_BASE + "play drums qqqqq\n",
+    _DYM_BASE + "section verse { play drums beat }\nsong { qqqqq }\n",
+    _DYM_BASE + "tempo qqqqq\nplay drums beat\n",
+])
+def test_unknown_name_without_close_match_has_no_hint(src):
+    with pytest.raises(SemanticError) as e:
+        analyze(parse(src))
+    assert "did you mean" not in str(e.value)
+
+
+@pytest.mark.parametrize("src, hint", [
+    ("instrument lead = sine gian 0.5\n", "did you mean 'gain'?"),
+    ("instrument lead = sine\npattern m { note C4 : 1/4 }\nplay lead m tranpose 2\n",
+     "did you mean 'transpose'?"),
+    ("instrument lead = sine\nhumanize timing 8 ms sead 3\n", "did you mean 'seed'?"),
+    ("instrument lead = sine\npattern m { note C4 : 1/4 }\nplay lead m\n"
+     "compress treshold -20 on lead\n", "did you mean 'threshold'?"),
+])
+def test_unknown_option_did_you_mean(src, hint):
+    from parser import ParseError
+    with pytest.raises(ParseError) as e:
+        parse(src)
+    assert "unexpected IDENT" in str(e.value) and hint in str(e.value)

@@ -267,6 +267,7 @@ def test_legacy_delay_matches_reference_and_cpp(tmp_path, effects):
            "pattern m {\n  note D3 : 1/3 @ 0.53\n  note A4 : 1/2\n  chord [C4, E4, G4] : 1\n}\n"
            "play lead m\n")
     result = analyze(parse(src))
+    assert result.instrument_info is not None
     assert not result.stereo and not any(i.effects or i.is_drums
                                          for i in result.instrument_info.values())
     py_path = str(tmp_path / "py.wav")

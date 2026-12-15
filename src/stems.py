@@ -229,6 +229,17 @@ def _run(runner: DemucsRunner, model: str, device: str, out_dir: str, wavs: List
         raise StemsError("demucs failed: " + " | ".join(tail))
 
 
+def auto_device(runner: DemucsRunner) -> str:
+    """The Demucs device for device="auto": cuda when the runner's torch
+    sees a GPU, unless CUDA_VISIBLE_DEVICES hides every GPU here. A Windows
+    python reached through WSL interop does not inherit that variable, so
+    it is checked on this side too."""
+    hidden = os.environ.get("CUDA_VISIBLE_DEVICES")
+    if hidden is not None and hidden.strip() in ("", "-1"):
+        return "cpu"
+    return "cuda" if runner.cuda else "cpu"
+
+
 def separate_many(paths: List[str], out_dir: str, model: str = DEFAULT_MODEL,
                   device: str = "auto", runner: Optional[DemucsRunner] = None,
                   log=None) -> List[Dict[str, str]]:
@@ -246,7 +257,7 @@ def separate_many(paths: List[str], out_dir: str, model: str = DEFAULT_MODEL,
     if todo:
         runner = runner or find_demucs()
         if device == "auto":
-            device = "cuda" if runner.cuda else "cpu"
+            device = auto_device(runner)
         in_dir = os.path.join(out_dir, "_input")
         os.makedirs(in_dir, exist_ok=True)
         wavs = []

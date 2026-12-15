@@ -7,6 +7,7 @@ eval song (torch tests skip where torch is not installed)."""
 import os
 import sys
 from fractions import Fraction as F
+from typing import cast
 
 import numpy as np
 import pytest
@@ -20,9 +21,10 @@ import transcribe_poly as tp  # noqa: E402
 SR = ms.SR
 
 
-def _tone(freq, sec=2.0, partials=(1.0, 0.5, 0.25)):
+def _tone(freq, sec=2.0, partials=(1.0, 0.5, 0.25)) -> np.ndarray:
     t = np.arange(int(SR * sec)) / SR
-    return sum(a * np.sin(2 * np.pi * freq * (k + 1) * t) for k, a in enumerate(partials)) * 0.3
+    # cast: sum() starts from int 0, so pyright types it as a scalar
+    return cast(np.ndarray, sum(a * np.sin(2 * np.pi * freq * (k + 1) * t) for k, a in enumerate(partials))) * 0.3
 
 
 def _have_weights():
@@ -102,6 +104,7 @@ def _random_layers(rng):
             layers.append(("bn", rng.uniform(0.5, 1.5, n).astype(np.float32),
                            rng.normal(0, 0.1, n).astype(np.float32)))
         else:
+            assert isinstance(shape, tuple)   # ARCH: int for "bn", a 4-tuple for convs
             kf, kt, cin, cout = shape
             # small channel counts keep the test fast; the time widths are
             # the real ones, so the chunk context is exercised

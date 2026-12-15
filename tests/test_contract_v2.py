@@ -38,6 +38,7 @@ def test_legacy_program_gets_one_track_per_play_at_beat_0():
            "play lead m\nplay bass b\n")
     r = analyze(parse(src))
     assert r.plays == [("lead", "m"), ("bass", "b")]
+    assert r.tracks is not None
     assert [(t.index, t.instrument, t.pattern, t.start_beat, t.transpose) for t in r.tracks] == \
         [(0, "lead", "m", 0.0, 0), (1, "bass", "b", 0.0, 0)]
     # same events as the legacy view, plus the v2 fields
@@ -56,6 +57,7 @@ def test_legacy_program_gets_one_track_per_play_at_beat_0():
     assert r.total_sec == 3.75 * (60.0 / 90.0)
     assert r.features == frozenset()
     assert r.stereo is False
+    assert r.instrument_info is not None
     assert set(r.instrument_info) == {"lead", "bass"}
     info = r.instrument_info["bass"]
     assert (info.waveform, info.gain, info.pan, info.program, info.effects, info.is_drums) == \
@@ -75,9 +77,11 @@ def test_tracks_use_each_players_own_waveform_and_envelope():
     r = analyze(parse(src))
     assert r.note_events["m"][0].waveform == "sine"
     assert r.note_events["m"][0].attack_sec is None
+    assert r.tracks is not None
     ea, eb = r.tracks[0].events[0], r.tracks[1].events[0]
     assert (ea.waveform, ea.attack_sec, ea.release_sec) == ("sine", None, None)
     assert (eb.waveform, eb.attack_sec, eb.release_sec) == ("square", 0.1, 0.2)
+    assert r.instrument_info is not None
     assert r.instrument_info["b"].attack_sec == 0.1
     assert r.features == frozenset({"envelope"})
 
@@ -88,6 +92,7 @@ def test_dce_counter_keeps_legacy_per_pattern_meaning():
     r = analyze(parse(src))
     assert r.dce_eliminated == 1
     # the vel-0 note is not synthesized; it stays only as a rest (timeline)
+    assert r.tracks is not None
     sounding = [[ev for ev in t.events if ev.freq_hz is not None] for t in r.tracks]
     assert [len(evs) for evs in sounding] == [1, 1]
     assert sounding[0][0].start_beat == 1.0
@@ -97,6 +102,7 @@ def test_slide_and_strum_track_fields():
     src = ("tempo 60\ninstrument g = pulse\n"
            "pattern m {\nnote C4 : 1\nslide G4 : 1\nstrum [C3, E3, G3] : 1 delay 0.5\n}\nplay g m\n")
     r = analyze(parse(src))
+    assert r.tracks is not None
     evs = r.tracks[0].events
     assert [e.midi_note for e in evs] == [60, 67, 48, 52, 55]
     assert evs[1].slide_from_freq == pitch_to_freq("C4")
@@ -110,6 +116,7 @@ def test_hand_built_result_derives_v2_view():
     r = SemanticResult(120.0, {"lead": "square"}, {"m": [ev]}, [("lead", "m")])
     assert r.effects == [] and r.tempo_map == [TempoPoint(0.0, 120.0, 0.0)]
     assert r.instrument_info == {"lead": InstrumentInfo("lead", "square")}
+    assert r.tracks is not None
     (t,) = r.tracks
     assert (t.index, t.instrument, t.pattern, t.start_beat) == (0, "lead", "m", 0.0)
     e = t.events[0]
@@ -130,6 +137,7 @@ def test_dur_sec_across_a_tempo_change():
     ev = NoteEvent(440.0, 3.0, 2.0, "sine")              # beats 3..5 span the change at 4
     r = SemanticResult(120.0, {"a": "sine"}, {"m": [ev]}, [("a", "m")],
                        tempo_map=[TempoPoint(0.0, 120.0, 0.0), TempoPoint(4.0, 60.0, 2.0)])
+    assert r.tracks is not None
     e = r.tracks[0].events[0]
     assert e.start_sec == 1.5 and e.dur_sec == 1.5
     assert r.total_sec == 3.0

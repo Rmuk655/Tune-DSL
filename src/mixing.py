@@ -371,7 +371,9 @@ def biquad(x: np.ndarray, coeffs) -> np.ndarray:
     lf = _fast_lfilter()
     if lf is not None:
         b0, b1, b2, a1, a2 = coeffs
-        return lf([b0, b1, b2], [1.0, a1, a2], np.asarray(x, dtype=np.float64))
+        y = lf([b0, b1, b2], [1.0, a1, a2], np.asarray(x, dtype=np.float64))
+        assert isinstance(y, np.ndarray)  # lfilter returns a (y, zf) tuple only when zi is given
+        return y
     return _biquad_py(np.asarray(x, dtype=np.float64), coeffs)
 
 

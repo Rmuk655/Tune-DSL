@@ -1,5 +1,6 @@
 """Voice split and tempo choice in transcribe_poly: the lead-melody path
-(lead_path), the octave-below echo filter (_drop_sub_octaves) and the
+(lead_path), the octave-below echo filter (_drop_sub_octaves), the
+partials-only chord part filter (drop_ghost_chords) and the
 beat-tracker check on the tempo (_trackable_tempo). All inputs are
 built by hand, so the tests need no audio model."""
 import os
@@ -83,6 +84,40 @@ def test_split_voices_drops_sub_octave_echo(monkeypatch):
     assert 48 not in [q.midi for q in out] and len(out) == 3
     monkeypatch.setattr(tp, "DROP_SUB_OCTAVES", False)
     assert len(tp.split_voices(list(notes))) == 4
+
+
+def _ghost_part(chord_offsets):
+    """A bass line (C2 D2 E2 F2) and a lead line (G4 A4 B4 C5), one note a
+    beat, plus a chords note on each beat at chord_offsets[i] over the bass."""
+    notes = []
+    for i, (b, m) in enumerate(zip((36, 38, 40, 41), (67, 69, 71, 72))):
+        notes += [_q(i, 1, b, 0.9, "bass"), _q(i, 1, m, 0.8, "melody"),
+                  _q(i, 1, b + chord_offsets[i], 0.4)]
+    return notes
+
+
+def test_drop_ghost_chords_drops_a_part_made_of_partials(monkeypatch):
+    out = tp.drop_ghost_chords(_ghost_part((12, 19, 24, 12)))
+    assert [q.voice for q in out].count("chords") == 0 and len(out) == 8
+    monkeypatch.setattr(tp, "GHOST_CHORDS", False)
+    assert len(tp.drop_ghost_chords(_ghost_part((12, 19, 24, 12)))) == 12
+
+
+def test_drop_ghost_chords_keeps_a_real_chord_part():
+    # thirds and sixths over the bass are no partials: the part stays whole
+    notes = _ghost_part((16, 21, 15, 12))
+    assert tp.drop_ghost_chords(list(notes)) == notes
+
+
+def test_drop_ghost_chords_keeps_a_power_chord_part():
+    # a played power chord (root, fifth, octave) an octave over the bass
+    # sits on the bass's 2nd, 3rd and 4th harmonics, but it is played as
+    # loud and held as long as the bass: it is not a partial
+    notes = []
+    for i, (b, m) in enumerate(zip((36, 38, 40, 41), (67, 69, 71, 72))):
+        notes += [_q(i, 1, b, 0.9, "bass"), _q(i, 1, m, 0.8, "melody")]
+        notes += [_q(i, 1, b + k, 0.8) for k in (12, 19, 24)]
+    assert tp.drop_ghost_chords(list(notes)) == notes
 
 
 def _clicks(bpms, secs, fps=tp.ONSET_FPS):

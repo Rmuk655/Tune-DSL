@@ -25,6 +25,14 @@ requires_sf2 = pytest.mark.skipif(
     not HAVE_TSF or find_default_soundfont() is None,
     reason="tinysoundfont or a default soundfont not installed (requirements-sf2.txt)")
 
+# the pan tests measure GeneralUser GS (soundfonts/, gitignored): its GM lead
+# 81 is a centred preset; FluidR3_GM and TimGM6mb pan their leads differently
+_DEFAULT_SF = find_default_soundfont()
+requires_generaluser = pytest.mark.skipif(
+    not HAVE_TSF or _DEFAULT_SF is None
+    or "generaluser" not in os.path.basename(_DEFAULT_SF).lower(),
+    reason="pan tests need the GeneralUser GS soundfont (soundfonts/GeneralUser-GS.sf2)")
+
 
 def _one_instrument(info, events, tempo_bpm=120.0, tempo_map=None, effects=None):
     return SemanticResult(
@@ -67,7 +75,6 @@ def test_kit_kick_energy_is_low():
     assert power[freqs < 150].sum() > 0.5 * power.sum()
 
 
-@requires_sf2
 def _balance(pan):
     """(L - R) / (L + R) of the RMS of a centred GM lead at `pan`: 1 is left
     only, -1 right only (a ratio L / R would divide by zero at pan -1,
@@ -78,7 +85,7 @@ def _balance(pan):
     return (rms[0] - rms[1]) / (rms[0] + rms[1])
 
 
-@requires_sf2
+@requires_generaluser
 def test_pan_moves_the_stereo_image():
     # tinysoundfont's CC10 covers the whole field: pan -1 leaves the right
     # channel silent, pan 1 leaves about 9 % on the left (CC10 stops at 127)
@@ -88,7 +95,7 @@ def test_pan_moves_the_stereo_image():
     assert right < -0.8
 
 
-@requires_sf2
+@requires_generaluser
 def test_sample_pan_law_matches_the_synth():
     # the sampled tabla and mridangam hits are panned by _pan_gains: it must
     # place a source where tinysoundfont's CC10 places a centred preset
@@ -130,10 +137,12 @@ def test_tempo_map_places_note_by_start_sec():
     result = _one_instrument(info, [NoteEvent(None, 0.0, 8.0, "sine"),
                                     NoteEvent(pitch_to_freq("C4"), 8.0, 1.0, "sine")],
                              tempo_map=tmap)
+    assert result.tracks is not None
     assert result.tracks[0].events[1].start_sec == 6.0
     out = render_sf2(result)
     onset = np.argmax(np.abs(out[:, 0]) > 0.01) / SR
     assert 6.0 <= onset < 6.05
+    assert result.total_sec is not None
     assert len(out) >= int((result.total_sec + sf2_render.TAIL_SEC) * SR)
 
 
@@ -325,11 +334,11 @@ def test_render_sf2_too_many_instruments_is_render_error():
 
 
 @requires_sf2
-def test_render_sf2_kits_with_different_programs_is_render_error():
+def test_render_sf2_kits_with_different_programs():
     src = ("instrument d = kit program 1\ninstrument e = kit program 26\n"
            "pattern h { hit kick : 1 }\nplay d h\nplay e h\n")
-    with pytest.raises(Sf2RenderError, match="different programs"):
-        render_sf2(analyze(parse(src)))
+    out = render_sf2(analyze(parse(src)))
+    assert out.shape[1] == 2 and np.abs(out).max() > 0.1
 
 
 @pytest.mark.skipif(not os.path.isfile(GU_PATH), reason="GeneralUser GS not downloaded (setup.sh)")

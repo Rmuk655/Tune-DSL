@@ -106,8 +106,10 @@ def test_statements_fill_semantic_result():
     res = compile_src(BASE + "bus room = reverb 1.5 1.0\neffect lowpass 4000 on room\n"
                       "bus echo = delay 0.25 0.4\nsend keys to room -6 dB\n"
                       "send bass to echo -12 pre\nfade in 2 beats on keys\nfade out 1 bars\n")
+    assert res.buses is not None
     assert [b.name for b in res.buses] == ["room", "echo"]
     assert res.buses[0].effects == [("reverb", [1.5, 1.0]), ("lowpass", [4000.0])]
+    assert res.instrument_info is not None
     (b, g, pre), = res.instrument_info["keys"].sends
     assert b == 0 and g == pytest.approx(10 ** (-6 / 20)) and not pre
     assert res.instrument_info["bass"].sends[0][0] == 1 and res.instrument_info["bass"].sends[0][2]
@@ -115,22 +117,27 @@ def test_statements_fill_semantic_result():
     assert res.instrument_info["keys"].volume == [(0.0, 1.0, None, 0.0)]
     # master fade out over the last bar (the song is one 4/4 bar, 2 s)
     assert res.master_volume == [(0.0, 2.0, 0.0, None)]
+    assert res.features is not None
     assert {"automation", "bus"} <= res.features
 
 
 def test_automation_positions_bars_beats_seconds():
     res = compile_src(BASE + "automate volume [bar 2: -6 dB, 6: 0 dB, 3.5 s: -3 dB, "
                              "3750 ms: -inf] on bass\n")
+    assert res.instrument_info is not None
     assert res.instrument_info["bass"].volume == [
         (2.0, 3.0, -6.0, 0.0), (3.0, 3.5, 0.0, -3.0), (3.5, 3.75, -3.0, None)]
 
 
 def test_master_options_drive_and_multiband():
     m = compile_src(BASE + "master loud\n").master
+    assert m is not None
     assert m.drive_db == 12.0 and m.multiband is None and m.loudness_lufs == -9.0
     m = compile_src(BASE + "master pop multiband 1 drive 4\n").master
+    assert m is not None and m.multiband is not None
     assert m.drive_db == 4.0 and len(m.multiband.bands) == 3
-    assert compile_src(BASE + "master pop\n").master.drive_db == 0.0
+    m = compile_src(BASE + "master pop\n").master
+    assert m is not None and m.drive_db == 0.0
 
 
 # -- automation DSP --
@@ -216,7 +223,9 @@ def test_multiband_is_flat_when_not_compressing():
     quiet = [mixing.Compressor(threshold_db=0.0, ratio=4.0) for _ in range(3)]
     mb = mixing.Multiband(200.0, 2500.0, quiet)
     x = _impulse() * 0.01                            # far under 0 dB
-    out = mixing.multiband([x], mb, SR)[0]
+    bands_out = mixing.multiband([x], mb, SR)
+    assert bands_out is not None  # None only for a Multiband with no bands
+    out = bands_out[0]
     low, mid, high = mixing.split_bands(x, mb, SR)
     assert np.array_equal(out, (low + mid) + high)
     h = np.abs(np.fft.rfft(out)) / 0.01
@@ -246,6 +255,7 @@ def test_loud_preset_is_louder_with_less_crest_and_under_ceiling():
         chs = [a[:, 0], a[:, 1]]
         out[p] = (mixing.integrated_lufs(chs, SR), mixing.crest_factor_db(chs),
                   mixing.true_peak_db(chs))
+        assert res.master is not None
         assert out[p][2] <= res.master.ceiling_db
     assert out["loud"][0] > out["pop"][0] + 1.0
     assert out["loud"][1] < out["pop"][1]
@@ -328,4 +338,5 @@ def test_true_peak_under_ceiling_with_saturation():
     res = compile_src(_example().replace("master pop", "master loud multiband 1"))
     out = ref.render_program(res)
     chs = [out[:, 0], out[:, 1]]
+    assert res.master is not None
     assert mixing.true_peak_db(chs) <= res.master.ceiling_db

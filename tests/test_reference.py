@@ -1,10 +1,15 @@
 import sys, os
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
+from typing import cast
+
 import numpy as np
 import pytest
 from semantic import NoteEvent
 import reference as ref
+
+# noise ignores phase; the cast keeps passing None (phase is typed np.ndarray)
+NO_PHASE = cast(np.ndarray, None)
 
 
 def test_render_empty_events():
@@ -162,8 +167,8 @@ def test_pulse_waveform_25_percent_duty():
 
 def test_noise_is_deterministic_and_bounded():
     idx = np.arange(1000, dtype=np.int64)
-    n1 = ref.waveform_sample("noise", None, idx)
-    n2 = ref.waveform_sample("noise", None, idx)
+    n1 = ref.waveform_sample("noise", NO_PHASE, idx)
+    n2 = ref.waveform_sample("noise", NO_PHASE, idx)
     assert np.array_equal(n1, n2)  # same index -> same output, every time
     assert np.all(n1 >= -1.0) and np.all(n1 <= 1.0)
     assert np.std(n1) > 0.1  # actually varies, not constant
@@ -171,7 +176,7 @@ def test_noise_is_deterministic_and_bounded():
 
 def test_noise_different_indices_differ():
     idx = np.arange(100, dtype=np.int64)
-    n = ref.waveform_sample("noise", None, idx)
+    n = ref.waveform_sample("noise", NO_PHASE, idx)
     assert len(np.unique(n)) > 50  # not degenerate/collapsed
 
 

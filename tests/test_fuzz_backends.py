@@ -48,6 +48,9 @@ CXXFLAGS = ["-O3", "-march=native", "-ffast-math", "-flto", "-funroll-loops"]  #
 MLIR_TOOLS = ("mlir-opt-21", "mlir-translate-21", "llc-21", "gcc")
 HAVE_GXX = shutil.which("g++") is not None
 HAVE_MLIR = all(shutil.which(t) is not None for t in MLIR_TOOLS)
+# the tools the fuzz parity tests need but cannot find, for the skip reason
+MISSING_TOOLS = [t for t in ("g++",) + MLIR_TOOLS if shutil.which(t) is None]
+MISSING_REASON = "missing tool(s): " + ", ".join(MISSING_TOOLS)
 
 WAVES = ["sine", "square", "saw", "triangle", "pulse", "noise"]
 DRUMS = ["kick", "snare", "rim", "clap", "hihat", "pedalhat", "openhat", "shaker",
@@ -389,7 +392,7 @@ def _install_f64_hooks():
 
         cm._legacy_driver, cm._stems_driver = legacy_hook, stems_hook
         ref._normalize, ref.mixing.master_bus = normalize_hook, master_bus_hook
-        cm._fuzz_f64_hooks = True
+        setattr(cm, "_fuzz_f64_hooks", True)   # module flag the f64 hooks set; not declared in codegen_mlir
 
 
 def render_three(result, workdir):
@@ -480,6 +483,7 @@ def check_seed(seed):
             return f"seed {seed}: backend error\n{traceback.format_exc()[-1500:]}\n{src}"
     bad = _backend_mismatches(out)
     if bad:
+        assert result.features is not None
         return f"seed {seed}: {' '.join(bad)} features={sorted(result.features)}\n{src}"
     return None
 
@@ -773,7 +777,7 @@ def test_generator_is_deterministic_and_valid():
         assert a == b
 
 
-@pytest.mark.skipif(not (HAVE_GXX and HAVE_MLIR), reason="g++ or the MLIR tools are missing")
+@pytest.mark.skipif(not (HAVE_GXX and HAVE_MLIR), reason=MISSING_REASON)
 def test_backends_agree_on_fuzz_seeds():
     with ThreadPoolExecutor(max_workers=4) as pool:
         failures = [f for f in pool.map(check_seed, FAST_SEEDS) if f]
@@ -787,7 +791,7 @@ NUMERIC_PARITY_SEEDS = list(range(8))
 SLOW = pytest.mark.skipif(not os.environ.get("TUNE_SLOW"),
                           reason="slow soak test: set TUNE_SLOW=1 to run it")
 NEED_TOOLS = pytest.mark.skipif(not (HAVE_GXX and HAVE_MLIR),
-                                reason="g++ or the MLIR tools are missing")
+                                reason=MISSING_REASON)
 
 
 def _pool_failures(check, seeds):
@@ -922,8 +926,8 @@ def test_effect_arguments_out_of_range_are_rejected(effect, msg):
 
 def test_negative_effect_argument_without_parentheses_gets_a_hint():
     src = "instrument a = sine\npattern m { note C4 : 1 }\nplay a m\neffect delay 0.3 -0.5\n"
-    with pytest.raises(SemanticError, match="parentheses"):
-        analyze(parse(src))
+    with pytest.raises(ParseError, match=r"\(-0.5\) for a negative argument"):
+        parse(src)
 
 
 @pytest.mark.parametrize("effect", [

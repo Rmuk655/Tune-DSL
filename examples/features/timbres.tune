@@ -1,0 +1,30 @@
+# Feature demo: the four timbres (manual 3.8.2).
+# supersaw: three detuned saws; warmpad: soft detuned voices with a slow
+# swell; subbass: sine plus a sub octave; epiano: FM bell that decays.
+tempo 100
+
+instrument lead = supersaw gain 0.35 pan 0.2 program 82
+instrument pad  = warmpad gain 0.4 pan -0.25 program 90
+instrument bass = subbass gain 0.7 program 39
+instrument keys = epiano gain 0.5 pan -0.1 program 5
+
+effect reverb 1.6 0.25 on pad
+
+pattern roots { note A1 : 4  note F1 : 4  note C2 : 4  note G1 : 4 }
+pattern pads {
+  chord [A3, C4, E4] : 4  chord [F3, A3, C4] : 4
+  chord [G3, C4, E4] : 4  chord [G3, B3, D4] : 4
+}
+pattern comp {
+  repeat 4 { rest : 1  chord [C5, E5] : 1/2  rest : 1/2  chord [A4, E5] : 1  rest : 1 }
+}
+pattern hook {
+  rest : 8
+  note E5 : 1  note D5 : 1/2  note C5 : 1/2  note D5 : 1  slide E5 : 1
+  note G5 : 2 vib 5.5 0.15 delay 0.3  note E5 : 1  note D5 : 1 bend -2
+}
+
+play bass roots
+play pad pads
+play keys comp
+play lead hook
