@@ -292,6 +292,22 @@ def test_beat_period_is_estimated_below_one_frame():
         assert abs(tempo - bpm) < 0.3, (bpm, tempo)
 
 
+def test_period_refine_ignores_the_half_beat_peak_at_32_beats():
+    # an onset autocorrelation with peaks on every half beat; the one at
+    # 31.5 beats is a little higher than the one at 32 (8th-note hats did
+    # this on a real song): the refined period must stay on the beat
+    p = 28.57
+    lags = np.arange(2048, dtype=float)
+    ac = np.zeros_like(lags)
+    for m in np.arange(0.5, 40.0, 0.5):
+        h = 1.0 if m == int(m) else 0.3
+        if m == 31.5:
+            h = 1.02
+        ac += h * np.exp(-0.5 * ((lags - m * p) / 1.5) ** 2)
+    ac[0] = 2.0
+    assert abs(audio_compare._refine_period(ac, 29) - p) < 0.05
+
+
 def test_tempo_octave_errors_fold_to_the_same_beat():
     f = lambda t: {"tempo_bpm": t}
     assert audio_compare._tempo_ratio(f(110.0), f(220.0)) == pytest.approx(1.0)
@@ -317,6 +333,37 @@ def test_beat_chroma_survives_a_half_beat_grid_shift(monkeypatch):
     one_grid = {k: v for k, v in fa.items() if k != "chroma_csum"}
     assert audio_compare._beat_chroma_similarity(fe, one_grid) < 0.97   # the shift hurts one grid
     assert audio_compare._beat_chroma_similarity(fe, fa) > 0.99
+
+
+def test_beat_chroma_survives_a_three_halves_tempo_reading(monkeypatch):
+    # a shuffle's tracker can pick 3/2 of the tempo in one take and not
+    # the other (a real song read 164 against its render's 109.4); the
+    # same audio must keep its chroma match
+    x = _mono(TUNE_A)
+    fe = audio_compare._music_features(x, SAMPLE_RATE)
+    real = audio_compare._beat_grid
+
+    def faster(onset, hop_sec):
+        tempo, period, phase = real(onset, hop_sec)
+        return tempo * 1.5, period / 1.5, phase
+
+    monkeypatch.setattr(audio_compare, "_beat_grid", faster)
+    fa = audio_compare._music_features(x, SAMPLE_RATE)
+    one_grid = {k: v for k, v in fa.items() if k != "chroma_csum"}
+    assert audio_compare._beat_chroma_similarity(fe, one_grid) < 0.9
+    assert audio_compare._beat_chroma_similarity(fe, fa) > 0.99
+
+
+def test_the_expected_grid_is_only_used_when_the_onsets_match():
+    # onsets that do not line up (another song, or a take at another
+    # speed) mean another timeline: cutting that take on the expected's
+    # grid would only add chance chroma matches
+    rng = np.random.default_rng(0)
+    events = rng.random(1500) ** 8
+    other = rng.random(1500) ** 8
+    fe = {"hop_sec": 0.02, "onset": events}
+    assert audio_compare._same_timeline(fe, {"hop_sec": 0.02, "onset": np.roll(events, 7)})
+    assert not audio_compare._same_timeline(fe, {"hop_sec": 0.02, "onset": other})
 
 
 BEAT_1 = "hit [kick, hihat] : 1/2 hit hihat : 1/2 hit [snare, hihat] : 1/2 hit hihat : 1/2 " * 2

@@ -90,6 +90,29 @@ def test_mlir_parity_bandlimited_supersaw(tmp_path):
     assert lsb_diff(r, tmp_path, "mlir") == 0
 
 
+# the harmonic stacks on the per-track (stem) path: own effects, eq, a
+# send to a reverb bus, vibrato with a delay
+STEM_PROGRAM = (
+    "tempo 105\n"
+    "instrument a = flute envelope 0.03 0.15 gain 0.8 vibrato 5.2 0.08 delay 0.2\n"
+    "instrument b = bowed envelope 0.03 0.15 gain 0.4 pan -0.2\n"
+    "instrument c = bowed envelope 0.06 0.25 gain 0.3 pan 0.2\n"
+    "effect lowpass 2400 on b\neq highpass 200 on a\n"
+    "bus room = reverb 1.2 1.0\nsend a to room -14 dB\nsend c to room -12 dB\n"
+    "pattern m { note C5 : 1\n  slide G5 : 1/2\n  note Eb5 : 3/2 }\n"
+    "play a m\nplay b m\nplay c m\n")
+
+
+@requires_gxx
+def test_cpp_parity_harmonic_stacks_on_stems(tmp_path):
+    assert lsb_diff(result_of(STEM_PROGRAM), tmp_path, "cpp") == 0
+
+
+@requires_mlir
+def test_mlir_parity_harmonic_stacks_on_stems(tmp_path):
+    assert lsb_diff(result_of(STEM_PROGRAM), tmp_path, "mlir") == 0
+
+
 # -- semantics --
 
 def _first_event(src: str):
@@ -190,6 +213,33 @@ def test_epiano_decays_and_mellows():
         f = np.fft.rfftfreq(len(x), 1.0 / SR)
         return float(mag[f > 1.5 * f0].sum() / mag.sum())
     assert upper_share(tail) < 0.5 * upper_share(head)
+
+
+@pytest.mark.parametrize("wf", sorted(ref.HARMONIC_TIMBRES))
+def test_harmonic_stack_recurrence_is_the_direct_sum(wf):
+    weights, gain = ref.HARMONIC_TIMBRES[wf]
+    p = np.linspace(0.0, 1.0, 4001)[:-1]
+    a = 2 * np.pi * p
+    direct = np.sin(a) + sum(w * np.sin((k + 2) * a) for k, w in enumerate(weights))
+    assert np.max(np.abs(ref.harmonic_stack(p, weights, gain) - gain * direct)) < 1e-12
+
+
+@pytest.mark.parametrize("wf", sorted(ref.HARMONIC_TIMBRES))
+def test_harmonic_stack_levels_match_the_weights(wf):
+    """Each partial of a held note sits at its fitted level (re the
+    fundamental) within 0.5 dB, and nothing sounds above the 8th."""
+    weights, _ = ref.HARMONIC_TIMBRES[wf]
+    f0 = pitch_to_freq("A3")
+    v = note(wf, pitch="A3", beats=4)[int(0.2 * SR):int(1.8 * SR)]
+    mag = np.abs(np.fft.rfft(v * np.hanning(len(v))))
+    f = np.fft.rfftfreq(len(v), 1.0 / SR)
+
+    def level(hz):
+        return float(mag[np.abs(f - hz) < 3.0].max())
+    h1 = level(f0)
+    for k, w in enumerate(weights, start=2):
+        assert abs(20 * np.log10(level(k * f0) / h1) - 20 * np.log10(w)) < 0.5
+    assert level(9 * f0) < 1e-4 * h1 and level(10 * f0) < 1e-4 * h1
 
 
 # -- Nyquist guard on the kit tune --

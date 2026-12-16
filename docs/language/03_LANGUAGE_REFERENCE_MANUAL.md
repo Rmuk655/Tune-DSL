@@ -184,7 +184,8 @@ instead.
 
 ### `instrument <name> = <waveform> [envelope <attack> <release>]`
 `<waveform>` is one of `sine, square, saw, triangle, pulse, noise`, or
-one of the timbres `supersaw, warmpad, subbass, epiano` (§3.8.2).
+one of the timbres `supersaw, warmpad, subbass, epiano, flute, bowed`
+(§3.8.2).
 `attack`/`release` (seconds, each `>= 0`) override the default 5ms
 linear fade-in/out for notes played by this instrument. **Only the
 Python backend renders a custom envelope** — see §5. Instrument names
@@ -332,7 +333,7 @@ front end is entirely backend-agnostic. Select with
 |---|:---:|:---:|:---:|
 | All 6 waveforms, velocity, all 5 effects, `strum` | ✅ | ✅ | ✅ |
 | `slide` | ✅ | ✅ | ✅ |
-| Timbres `supersaw`, `warmpad`, `subbass`, `epiano` (§3.8.2) | ✅ | ✅ | ✅ |
+| Timbres `supersaw`, `warmpad`, `subbass`, `epiano`, `flute`, `bowed` (§3.8.2) | ✅ | ✅ | ✅ |
 | Per-instrument `envelope` | ✅ | ✅ | ✅ |
 | v2 timing: tempo map, `time`, ties, tuplets, `use`, `transpose`, `play ... at/repeat/@`, `section`/`song` | ✅ | ✅ | ✅ |
 | v2 instrument `gain` | ✅ | ✅ | ✅ |
@@ -450,7 +451,7 @@ prints `polished song.wav (12.40s, -16.0 LUFS, -1.4 dBTP, 16-bit)`.
 
 ### 3.8.2 Timbres
 
-Four extra waveform names give richer tones. They are opt-in: a program
+Six extra waveform names give richer tones. They are opt-in: a program
 that does not name them renders bit-identical to before. They work with
 every note form (`note`, `chord`, `slide`, `vib`, `bend`), `gain`,
 `pan` and `envelope`, and all three backends render them identically
@@ -470,13 +471,18 @@ instrument keys = epiano envelope 0.002 0.3
 | `warmpad` | soft pad | 3 soft voices (sine + 0.25 2nd + 0.08 3rd harmonic) at ratios 1, 1.004, 0.996, levels 1, 0.4, 0.4, times 0.5; default envelope 0.3 s attack, 0.5 s release |
 | `subbass` | round bass | sine + 0.5 sine an octave below + 0.3 2nd + 0.15 3rd harmonic, times 0.7 |
 | `epiano` | electric piano | FM, ratio 1: sin(2πp + I sin 2πp), index I from 1.9 falling to 0.3 (-60 dB in 0.8 s), level -60 dB in 3 s |
+| `flute` | soft sung lead | harmonic stack: harmonics 2-8 at -21, -24, -24, -26, -33, -36, -42 dB, times 1 / sqrt(1 + sum w²) |
+| `bowed` | bright string lead | harmonic stack: harmonics 2-8 at -8, -16, -22, -28, -32, -38, -35 dB |
 
 A detuned voice's phase is frac(cycles x ratio + offset), where cycles
 is the note's unwrapped phase, so detune follows `slide`, `vib` and
-`bend`. The `epiano` decay starts at each note's onset. `warmpad`
+`bend`. The `epiano` decay starts at each note's onset. `flute`
+and `bowed` sum the first eight harmonics at fixed levels,
+fitted to separated stems of a recording (SOUNDFONT.md §4.4); they
+have the RMS of a sine, so swapping one in keeps the level. `warmpad`
 takes its slow envelope only when the instrument gives no `envelope`;
 an explicit `envelope` wins. With `--bandlimit`, `supersaw` gets a
-polyBLEP correction on each of its saws; the other three are smooth
+polyBLEP correction on each of its saws; the others are smooth
 (no steps), so they need none. A misspelt name gets a hint:
 `unknown waveform 'supersaws' ...; did you mean 'supersaw'?`. Like the
 other waveforms, a timbre cannot take `tune`. The MIDI export and

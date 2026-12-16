@@ -618,6 +618,54 @@ those of a real low membrane, which the current one-sine synth voice
 `TUNE_MRIDANGAM_SYNTH=0` or `render_sf2(..., mridangam_synth_on=False)`
 keeps the GM notes for all five. No example uses mridangam strokes.
 
+### 4.4 Melodic timbres fitted to stems
+
+The synth (non-SoundFont) melodic parts of the Kangal Irandal replica
+were fitted the way the tabla strokes were (§4.2), but on harmonic
+balance. For every note of a part (0.25 s or longer), the level of
+harmonics 2-8 relative to the fundamental (peak within +-2.5 % of k f0,
+Hann window from 60 ms after the onset), median over all notes. The
+reference is the Demucs stem the part sits in (bass: `bass`; the flute,
+which carries the sung line: `vocals`; the violin interlude: `other`),
+the synth side a render with every other instrument at gain 0. Gap =
+mean |dB difference| over harmonics 2-8. A change was kept only if the
+gap shrank and the cpp render's S (score/100 + chroma + 0.5 x loudness)
+did not fall.
+
+Two new opt-in timbres came out of it (`src/reference.py`
+`HARMONIC_TIMBRES`, ids 13 and 14 in both compiled backends, 0 LSB):
+`flute` and `bowed`, the fundamental plus harmonics 2-8 at fixed
+weights, summed by the Chebyshev recurrence, with the RMS of a sine.
+The weights started at the stem levels and were corrected once by the
+measured synth-vs-stem difference (the room send and the master move
+each partial by 1-2 dB).
+
+| Part | Before | After | Gap h2-h8 |
+|---|---|---|---|
+| bass | `triangle` | `saw` + `effect lowpass 120` | 24.50 to 0.63 dB |
+| flute | `sine` | `flute` | 31.97 to 0.05 dB |
+| violin | `triangle` gain 0.4 + `effect lowpass 3500` | `bowed` gain 0.25, no lowpass | 23.87 to 0.03 dB |
+
+| Render (cpp) | score | chroma | onset | loudness | S |
+|---|---|---|---|---|---|
+| baseline | 88.2 | 0.826 | 0.626 | 0.734 | 2.0750 |
+| bass only | 87.6 | 0.825 | 0.625 | 0.748 | 2.0750 |
+| flute only | 88.2 | 0.826 | 0.626 | 0.734 | 2.0750 |
+| violin only | 88.2 | 0.826 | 0.626 | 0.735 | 2.0755 |
+| all three | 87.6 | 0.825 | 0.625 | 0.750 | 2.0760 |
+
+The bass change trades spectral correlation (0.940 to 0.914) for
+loudness correlation; S holds. Bass lowpass 200 and 150 gave gaps 2.94
+and 1.55 dB (S 2.0740, 2.0750). Rejected: a `reed` stack fitted to the
+male sung line for the clarinet (gap 20.65 to under 1 dB, but S 2.0705
+to 2.0730 at every level tried, below the triangle's 2.0750; it was
+removed from the engine), `bowed` on the string pad (S 2.0710),
+`warmpad` as the flute (S 2.0700) and a plain saw violin (S 2.0755, but
+onset 0.626 to 0.614 and a 6.6 dB gap). The guitar, string pad and harp
+share the `other` stem with chords, so their harmonic levels there are
+the mix's, not the instrument's; they were not refitted. The mandolin
+(`saw`) was already within 1.3 dB.
+
 ## 5. Limits
 
 - Timbre is "General MIDI-ish". GeneralUser GS (31 MB) is the default;

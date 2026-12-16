@@ -1044,6 +1044,13 @@ The guard assumes the 44100 Hz render rate all backends use. MIDI and
 `tests/test_timbres.py` (parity per timbre and backend, semantic
 errors, spectral checks, the guard).
 
+**Addendum (stem-fitted timbres).** `flute` and `bowed` (ids 13, 14)
+are fixed eight-harmonic stacks whose weights are fitted to the Demucs
+stems of the Kangal Irandal replica (SOUNDFONT.md §4.4), the same
+waveform-name route as above, so the parser and every existing program
+are untouched; a `reed` stack was fitted too and dropped because it
+lowered the replica's score at every level.
+
 ## ARCH-016b/c/d — Compile-time patterns, conditionals and loops: front-end expansion
 
 **Problem.** Writers repeat a melodic shape at several pitches and

@@ -61,6 +61,7 @@ CHROMA_BAND_HZ = (55.0, 5000.0)  # bins folded into the 12 pitch classes
 TEMPO_SEARCH_BPM = (60.0, 180.0)
 CHROMA_MAX_LAG_BEATS = 8
 CHROMA_ALIGN_TEMPO_TOL = 0.02    # tempos this close also share the expected's beat grid
+CHROMA_REGRID_MIN_ONSET = 0.2   # onset match that shows two takes keep the same time
 ONSET_MAX_LAG_SEC = 1.0
 LOUDNESS_MAX_LAG_SEC = 2.0
 LOUDNESS_SMOOTH_FRAMES = 10      # 200 ms
@@ -265,12 +266,16 @@ def _refine_period(ac: np.ndarray, period: int) -> float:
     ratio of two such tempos drifts by a beat within a minute. Follow the
     autocorrelation peak out to 2, 4, ... 32 beats, each time searching
     near the previous estimate, interpolate the peak and divide by the
-    beat count."""
+    beat count. The search window stays under a quarter beat: 3 percent of
+    32 beats is almost a whole beat, and a music track with 8th notes has
+    a peak at 31.5 beats that can come out a little higher than the one at
+    32 (one extra hi-hat bar did it), which put the tempo 1.6 percent off
+    and the beat-chroma grid 9 beats out of line by the song's end."""
     p = float(period)
     k = 2
     while k <= 32 and k * p + 3 < len(ac) // 2:
         c = int(round(k * p))
-        w = max(2, int(round(0.03 * c)))
+        w = max(2, min(int(round(0.03 * c)), int(p / 4.0) - 1))
         lo, hi = max(1, c - w), min(len(ac) - 2, c + w)
         j = lo + int(np.argmax(ac[lo:hi + 1]))
         if ac[j] <= 0 or j in (lo, hi):
@@ -335,6 +340,14 @@ def _beat_chroma_similarity(fe: dict, fa: dict) -> float:
     if ("chroma_csum" in fa and fe["tempo_bpm"] > 0 and fa["tempo_bpm"] > 0
             and abs(fa["tempo_bpm"] / fe["tempo_bpm"] - 1.0) <= CHROMA_ALIGN_TEMPO_TOL):
         grids.append(_beat_means(fa["chroma_csum"], _aligned_phase(fe, fa), fa["beat_period"]))
+    elif "chroma_csum" in fa and fe["tempo_bpm"] > 0 and _same_timeline(fe, fa):
+        # the two trackers chose different beat levels (a shuffle read
+        # as 3/2 of its tempo in one take and not the other): cut the
+        # actual on the expected's own grid, which a take played at the
+        # same speed follows to the end, whatever its tracker chose.
+        # Only when the onsets match: a take at another speed, or another
+        # song, would only gain the extra grid's chance matches
+        grids.append(_beat_means(fa["chroma_csum"], _aligned_phase(fe, fa), fe["beat_period"]))
     variants = []
     for b in grids:
         if len(b) < 4:
@@ -343,6 +356,19 @@ def _beat_chroma_similarity(fe: dict, fa: dict) -> float:
         m = len(b) // 2 * 2
         variants.append((b[0:m:2] + b[1:m:2]) / 2.0)
     return max(_chroma_seq_similarity(a, v, CHROMA_MAX_LAG_BEATS) for v in variants)
+
+
+def _same_timeline(fe: dict, fa: dict) -> bool:
+    """True when the two onset envelopes match (lagged Pearson of the
+    smoothed envelopes at least CHROMA_REGRID_MIN_ONSET): the takes play
+    the same events at the same times. Wrong songs and takes at another
+    speed score near 0; a render of the right song scores 0.25 to 0.65."""
+    if "onset" not in fe or "onset" not in fa:
+        return False
+    lag = int(round(ONSET_MAX_LAG_SEC / fe["hop_sec"]))
+    r = _lagged_pearson(_smooth(fe["onset"], ONSET_SMOOTH_FRAMES),
+                        _smooth(fa["onset"], ONSET_SMOOTH_FRAMES), lag)
+    return r >= CHROMA_REGRID_MIN_ONSET
 
 
 def _smooth(x: np.ndarray, k: int) -> np.ndarray:

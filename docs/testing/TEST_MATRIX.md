@@ -1,15 +1,15 @@
 # Test Matrix
 
-932 test functions across 47 files (1681 collected test cases once
-parametrized tests are expanded). Run of 2026-12-15 in WSL with
+1000 test functions across 50 files (1757 collected test cases once
+parametrized tests are expanded). Run of 2026-12-16 in WSL with
 `venv/bin/python -m pytest -q`:
 
 ```text
-1674 passed, 7 skipped
+1750 passed, 7 skipped
 ```
 
-The same run on Windows (no `g++`/MLIR toolchain there, so those tests
-skip) gave `1503 passed, 178 skipped`.
+The last Windows run (2026-12-15, 1681 cases; no `g++`/MLIR toolchain
+there, so those tests skip) gave `1503 passed, 178 skipped`.
 
 (seven skips: four slow fuzz soaks, which run with `TUNE_SLOW=1`, and
 three torch-vs-numpy Deep Salience checks, because the WSL venv has no

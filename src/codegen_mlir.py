@@ -59,7 +59,9 @@ import reference as ref
 SAMPLE_RATE = 44100
 WAVEFORM_ID = {"sine": 0, "square": 1, "saw": 2, "triangle": 3, "pulse": 4, "noise": 5,
                # timbres (reference.timbre_sample)
-               "supersaw": 9, "warmpad": 10, "subbass": 11, "epiano": 12}
+               "supersaw": 9, "warmpad": 10, "subbass": 11, "epiano": 12,
+               # harmonic stacks (reference.HARMONIC_TIMBRES)
+               "flute": 13, "bowed": 14}
 # polyBLEP (result.bandlimit); the supersaw keeps its id and runs polyBLEP when dt > 0
 BL_WAVEFORM_ID = {"saw": 6, "square": 7, "pulse": 8, "supersaw": 9}
 EFFECT_ID = {"lowpass": 0, "highpass": 1, "distortion": 2, "tremolo": 3, "delay": 4}
@@ -107,6 +109,46 @@ func.func @frac_voice(%raw: f64, %ratio: f64, %offset: f64) -> f64 {
   %q = arith.addf %m, %offset : f64
   %f = math.floor %q : f64
   %r = arith.subf %q, %f : f64
+  return %r : f64
+}
+
+// harmonic stack (reference.harmonic_stack): sin a + w2 sin 2a + ... +
+// w8 sin 8a, times gain, sin(k a) by the Chebyshev recurrence
+func.func @harmonic_stack(%p: f64, %w2: f64, %w3: f64, %w4: f64, %w5: f64,
+                          %w6: f64, %w7: f64, %w8: f64, %gain: f64) -> f64 {
+  %two_pi = arith.constant 6.283185307179586 : f64
+  %a = arith.mulf %two_pi, %p : f64
+  %s1 = math.sin %a : f64
+  %c = math.cos %a : f64
+  %c2 = arith.addf %c, %c : f64
+  %s2 = arith.mulf %c2, %s1 : f64
+  %m2 = arith.mulf %w2, %s2 : f64
+  %a2 = arith.addf %s1, %m2 : f64
+  %t3 = arith.mulf %c2, %s2 : f64
+  %s3 = arith.subf %t3, %s1 : f64
+  %m3 = arith.mulf %w3, %s3 : f64
+  %a3 = arith.addf %a2, %m3 : f64
+  %t4 = arith.mulf %c2, %s3 : f64
+  %s4 = arith.subf %t4, %s2 : f64
+  %m4 = arith.mulf %w4, %s4 : f64
+  %a4 = arith.addf %a3, %m4 : f64
+  %t5 = arith.mulf %c2, %s4 : f64
+  %s5 = arith.subf %t5, %s3 : f64
+  %m5 = arith.mulf %w5, %s5 : f64
+  %a5 = arith.addf %a4, %m5 : f64
+  %t6 = arith.mulf %c2, %s5 : f64
+  %s6 = arith.subf %t6, %s4 : f64
+  %m6 = arith.mulf %w6, %s6 : f64
+  %a6 = arith.addf %a5, %m6 : f64
+  %t7 = arith.mulf %c2, %s6 : f64
+  %s7 = arith.subf %t7, %s5 : f64
+  %m7 = arith.mulf %w7, %s7 : f64
+  %a7 = arith.addf %a6, %m7 : f64
+  %t8 = arith.mulf %c2, %s7 : f64
+  %s8 = arith.subf %t8, %s6 : f64
+  %m8 = arith.mulf %w8, %s8 : f64
+  %a8 = arith.addf %a7, %m8 : f64
+  %r = arith.mulf %a8, %gain : f64
   return %r : f64
 }
 
@@ -410,7 +452,7 @@ func.func @synth_event(%buffer: memref<?xf64>, %total_samples: index,
         %v = arith.mulf %car, %d2 : f64
         scf.yield %v : f64
       }
-      default {
+@HARMONIC_CASES@      default {
         %zero = arith.constant 0.0 : f64
         scf.yield %zero : f64
       }
@@ -578,6 +620,28 @@ func.func @apply_delay(%in_buf: memref<?xf64>, %out_buf: memref<?xf64>,
   return
 }
 """
+
+
+
+def _harmonic_cases() -> str:
+    """scf.index_switch cases calling @harmonic_stack with each
+    reference.HARMONIC_TIMBRES entry's weights and gain."""
+    out = []
+    for name, (weights, gain) in ref.HARMONIC_TIMBRES.items():
+        assert len(weights) == 7, name
+        lines = [f"      case {WAVEFORM_ID[name]} {{", f"        // {name}: harmonic stack"]
+        names = []
+        for k, v in enumerate(tuple(weights) + (gain,)):
+            lines.append(f"        %hw{k} = arith.constant {float(v)!r} : f64")
+            names.append(f"%hw{k}")
+        lines.append(f"        %v = func.call @harmonic_stack(%phase, {', '.join(names)}) : "
+                     f"({', '.join(['f64'] * 9)}) -> f64")
+        lines += ["        scf.yield %v : f64", "      }", ""]
+        out.append("\n".join(lines))
+    return "".join(out)
+
+
+_MLIR_FUNCTION_LIBRARY = _MLIR_FUNCTION_LIBRARY.replace("@HARMONIC_CASES@", _harmonic_cases())
 
 
 # Second part of the library: buffer helpers, the drum-kit voice building

@@ -96,10 +96,45 @@ def poly_blep(t: np.ndarray, dt: float, idt: float) -> np.ndarray:
 # start), its wrapped phase and the time t since the note start, so a
 # slide, vibrato or bend moves every partial together. Detuned voices
 # run at raw * ratio + offset. The C++ (codegen.py) and MLIR
-# (codegen_mlir.py) backends give them ids 9 / 10 / 11 / 12 and repeat
-# the same operations in the same order.
-TIMBRES = ("supersaw", "warmpad", "subbass", "epiano")
+# (codegen_mlir.py) backends give them ids 9 / 10 / 11 / 12 (13 / 14
+# for the harmonic stacks below) and repeat the same operations in the
+# same order.
+TIMBRES = ("supersaw", "warmpad", "subbass", "epiano", "flute", "bowed")
 _K60 = -6.907755278982137        # ln(1e-3): exponential decay to -60 dB
+
+# Harmonic-stack timbres: the fundamental plus harmonics 2..8 at fixed
+# weights, then one gain. The weights were fitted to the Demucs stems of a
+# recording, per harmonic, as median levels over every note of the part
+# (docs/architecture/SOUNDFONT.md, "Melodic timbres"). The gain is
+# 1 / sqrt(1 + sum of w^2), so a held note has the RMS of a sine:
+#   flute  a soft lead fitted to a sung line: harmonics 2-5 at -21 to
+#          -25 dB, falling to -40 dB by the 8th
+#   bowed  a bright string lead: -6 dB at the 2nd, about -7 dB per
+#          harmonic after it
+# sin(k a) comes from the Chebyshev recurrence s_k = 2 cos(a) s_(k-1) -
+# s_(k-2), so one sin and one cos per sample give all eight partials.
+HARMONIC_TIMBRES = {
+    # name: ((w2, w3, w4, w5, w6, w7, w8), gain)
+    "flute": ((0.0881, 0.0617, 0.0653, 0.0501, 0.0221, 0.0163, 0.0082), 0.9906),
+    "bowed": ((0.3936, 0.1659, 0.0776, 0.0407, 0.024, 0.0126, 0.0176), 0.9162),
+}
+
+
+def harmonic_stack(phase: np.ndarray, weights, gain: float) -> np.ndarray:
+    """sin a + w2 sin 2a + ... + w8 sin 8a, times gain (a = 2 pi phase)."""
+    a = 2 * np.pi * phase
+    s1 = np.sin(a)
+    c = np.cos(a)
+    c2 = c + c
+    prev = s1
+    cur = c2 * s1
+    acc = s1 + weights[0] * cur
+    for w in weights[1:]:
+        nxt = c2 * cur - prev
+        prev = cur
+        cur = nxt
+        acc = acc + w * cur
+    return acc * gain
 
 
 def _frac(raw: np.ndarray, ratio: float, offset: float) -> np.ndarray:
@@ -148,6 +183,9 @@ def timbre_sample(waveform: str, raw: np.ndarray, phase: np.ndarray, t: np.ndarr
         a = 2 * np.pi * phase
         index = 0.3 + 1.6 * np.exp(_K60 * t / 0.8)
         return np.sin(a + index * np.sin(a)) * np.exp(_K60 * t / 3.0)
+    if waveform in HARMONIC_TIMBRES:
+        weights, gain = HARMONIC_TIMBRES[waveform]
+        return harmonic_stack(phase, weights, gain)
     raise ValueError(f"unknown timbre {waveform!r}")
 
 

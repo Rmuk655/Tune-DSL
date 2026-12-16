@@ -25,7 +25,9 @@ from semantic import SemanticResult, beat_to_sec, has_pitch_mod
 
 WAVEFORM_ID = {"sine": 0, "square": 1, "saw": 2, "triangle": 3, "pulse": 4, "noise": 5,
                # timbres (reference.timbre_sample)
-               "supersaw": 9, "warmpad": 10, "subbass": 11, "epiano": 12}
+               "supersaw": 9, "warmpad": 10, "subbass": 11, "epiano": 12,
+               # harmonic stacks (reference.HARMONIC_TIMBRES)
+               "flute": 13, "bowed": 14}
 # band-limited (polyBLEP) variants, used when result.bandlimit (reference.blep_params);
 # the supersaw keeps its id and runs polyBLEP when dt > 0
 BL_WAVEFORM_ID = {"saw": 6, "square": 7, "pulse": 8, "supersaw": 9}
@@ -356,6 +358,30 @@ def mixing_tables(result, sample_rate, event_rows, add_event, auto=None, sends=N
     return per_inst, bq_rows, comp_rows, keys, master
 
 
+def harmonic_timbres_cpp() -> str:
+    """timbre_sample<id> for each reference.HARMONIC_TIMBRES entry: the
+    same Chebyshev recurrence as reference.harmonic_stack, op for op."""
+    out = []
+    for name, (weights, gain) in ref.HARMONIC_TIMBRES.items():
+        lines = [f"template <> __attribute__((SYNTH_MATH)) inline double "
+                 f"timbre_sample<{WAVEFORM_ID[name]}>(double, double phase, double, double, double) {{",
+                 f"    // {name}: harmonic stack (reference.harmonic_stack)",
+                 "    double a = 2.0 * M_PI * phase;",
+                 "    double s1 = std::sin(a);",
+                 "    double c = std::cos(a);",
+                 "    double c2 = c + c;",
+                 "    double prev = s1;",
+                 "    double cur = c2 * s1;",
+                 f"    double acc = s1 + {float(weights[0])!r} * cur;",
+                 "    double nxt;"]
+        for w in weights[1:]:
+            lines.append(f"    nxt = c2 * cur - prev; prev = cur; cur = nxt; "
+                         f"acc = acc + {float(w)!r} * cur;")
+        lines += [f"    return acc * {float(gain)!r};", "}", ""]
+        out.append("\n".join(lines))
+    return "\n".join(out)
+
+
 def generate_cpp(result: SemanticResult, sample_rate: int = 44100) -> str:
     """C++ source for any program (a port of reference.render_tracks)."""
     all_events = backend_events(result)
@@ -502,6 +528,7 @@ def generate_cpp(result: SemanticResult, sample_rate: int = 44100) -> str:
         "@TPK@": ",\n".join("    { " + ", ".join(repr(float(v)) for v in k) + " }"
                              for k in mixing.tp_kernels()),
     }
+    subs["@HARMONIC_TIMBRES@"] = harmonic_timbres_cpp()
     src = _FULL_TEMPLATE
     for key, value in subs.items():
         src = src.replace(key, value)
@@ -782,7 +809,7 @@ template <> __attribute__((SYNTH_MATH)) inline double timbre_sample<12>(double, 
     double index = 0.3 + 1.6 * std::exp(-6.907755278982137 * t / 0.8);
     return std::sin(a + index * std::sin(a)) * std::exp(-6.907755278982137 * t / 3.0);
 }
-
+@HARMONIC_TIMBRES@
 // One note into buf[0, len): phase (plain f*t, or the slide integral
 // f0*t + (f-f0)*t^2/(2T)), waveform, then the attack/release envelope
 // exactly as numpy.linspace builds it (step*k + start, last point set to
@@ -893,6 +920,8 @@ static void synth_mod_dispatch(std::vector<double>& b, const Ev& e) {
         case 10: synth_mod<10>(p, len, e, m); break;
         case 11: synth_mod<11>(p, len, e, m); break;
         case 12: synth_mod<12>(p, len, e, m); break;
+        case 13: synth_mod<13>(p, len, e, m); break;
+        case 14: synth_mod<14>(p, len, e, m); break;
     }
 }
 
@@ -914,6 +943,8 @@ static void synth_dispatch(std::vector<double>& b, const Ev& e) {
         case 10: synth_note<10, SLIDE>(p, len, e.freq, e.freq0, e.two_T, e.start, e.n, e.attack, e.release, e.amp, e.dt, e.idt); break;
         case 11: synth_note<11, SLIDE>(p, len, e.freq, e.freq0, e.two_T, e.start, e.n, e.attack, e.release, e.amp, e.dt, e.idt); break;
         case 12: synth_note<12, SLIDE>(p, len, e.freq, e.freq0, e.two_T, e.start, e.n, e.attack, e.release, e.amp, e.dt, e.idt); break;
+        case 13: synth_note<13, SLIDE>(p, len, e.freq, e.freq0, e.two_T, e.start, e.n, e.attack, e.release, e.amp, e.dt, e.idt); break;
+        case 14: synth_note<14, SLIDE>(p, len, e.freq, e.freq0, e.two_T, e.start, e.n, e.attack, e.release, e.amp, e.dt, e.idt); break;
     }
 }
 
