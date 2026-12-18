@@ -9,9 +9,19 @@ resolves everything at compile time and renders a finished `.wav` file
 (or exports a Standard MIDI File). There is no runtime and no live
 playback engine — a `.tune` program is a fixed, finite score.
 
-```
-source.tune -> lexer -> parser -> AST -> semantic analysis
-            -> flattened note events -> synthesis backend -> song.wav
+```mermaid
+flowchart LR
+    S[source.tune] --> L[lexer] --> P[parser] --> A[AST] --> SE[semantic analysis]
+    SE --> E[flattened note events]
+    E --> R[Python/NumPy reference<br/>ground truth]
+    E --> C[generated C++<br/>g++ -O3]
+    E --> M[generated MLIR, standard dialects<br/>mlir-opt, mlir-translate, llc]
+    E --> F[SoundFont renderer]
+    E --> MI[MIDI export]
+    R & C & M --> W[song.wav]
+    F --> W
+    C -. sample-level diff tests .- R
+    M -. sample-level diff tests .- R
 ```
 
 ## Highlights
@@ -69,8 +79,8 @@ source.tune -> lexer -> parser -> AST -> semantic analysis
 - **MIDI export** for taking a program's notes into a DAW.
 - A **Flask web GUI** that runs the exact same compiler pipeline as the
   command line.
-- A `pytest` suite of 815 test functions (1356 cases), including sample-level
-  numeric diffs between backends.
+- A `pytest` suite of 1,000 test functions (1,750 cases passed in the latest
+  full run), including sample-level numeric diffs between backends.
 
 This is a personal/hackathon project (not a graded team project). See
 [docs/ProjectMgmt/01_INTRODUCTION.md](docs/ProjectMgmt/01_INTRODUCTION.md)

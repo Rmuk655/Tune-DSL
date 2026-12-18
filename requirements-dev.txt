@@ -1,3 +1,4 @@
 -r requirements.txt
 pytest>=8.0
 mido>=1.3
+scipy>=1.10   # transcription and polish tests exercise the scipy paths (see requirements-transcribe.txt)
