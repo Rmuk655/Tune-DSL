@@ -168,5 +168,5 @@ def test_crlf_and_cr_only_line_endings_parse(eol):
 
 
 if __name__ == "__main__":
-    import pytest, sys as _s
+    import pytest
     raise SystemExit(pytest.main([__file__, "-v"]))

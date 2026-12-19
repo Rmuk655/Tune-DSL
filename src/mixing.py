@@ -319,10 +319,6 @@ def width_side_gain(width: float) -> float:
     return 0.5 * width
 
 
-def db_to_gain(db: float) -> float:
-    return math.pow(10.0, db / 20.0)
-
-
 # -- DSP kernels --
 
 def _biquad_py(x: np.ndarray, coeffs) -> np.ndarray:
@@ -381,12 +377,6 @@ def apply_eq(x: np.ndarray, bands, sample_rate: int = SAMPLE_RATE) -> np.ndarray
     for band in bands:
         x = biquad(x, biquad_coeffs(band, sample_rate))
     return x
-
-
-def _level(dets, n: int) -> list:
-    """Detector level per sample: max |d| over the detector channels,
-    0 past a detector's end (a key may be shorter than the stem)."""
-    return _level_array(dets, n).tolist()
 
 
 def _level_array(dets, n: int) -> np.ndarray:

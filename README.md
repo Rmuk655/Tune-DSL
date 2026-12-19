@@ -82,7 +82,7 @@ flowchart LR
 - A `pytest` suite of 1,000 test functions (1,750 cases passed in the latest
   full run), including sample-level numeric diffs between backends.
 
-This is a personal/hackathon project (not a graded team project). See
+This is a personal/hackathon project. See
 [docs/ProjectMgmt/01_INTRODUCTION.md](docs/ProjectMgmt/01_INTRODUCTION.md)
 for the fuller motivation.
 
@@ -174,5 +174,5 @@ TuneDSL/
 │   ├── features/   # one demo per v2 feature
 │   └── eval/       # transcription test scores
 ├── mlir_test/      # standalone MLIR prototypes, verified before embedding
-└── tests/          # pytest suite (815 test functions, one file per module)
+└── tests/          # pytest suite (1,000 test functions, one file per module)
 ```

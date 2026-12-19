@@ -756,11 +756,6 @@ def _phrase_patterns(evs: List[NoteEvent], bar_start: float, bar_len: float, bas
     return out
 
 
-def _chroma_corr_matrix(chroma: np.ndarray) -> np.ndarray:
-    """(bars, bars) Pearson correlation of the bars' chroma rows."""
-    return _shifted_corr(chroma, 0)
-
-
 def _shifted_corr(chroma: np.ndarray, t: int) -> np.ndarray:
     """(bars, bars): [g, s] = Pearson correlation of bar g's chroma with
     bar s's chroma moved up t semitones."""

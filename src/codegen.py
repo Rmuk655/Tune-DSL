@@ -13,7 +13,7 @@ Every program goes through one renderer, a port of reference.render_tracks
 per-instrument and master effects, FFT reverb).
 
 The math here is intentionally identical to reference.py so the two
-outputs can be numerically diffed (see tests/test_codegen_diff.py).
+outputs can be numerically diffed (see tests/test_codegen.py).
 """
 
 import math

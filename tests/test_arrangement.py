@@ -27,10 +27,6 @@ def pitched(result, track=None):
     return sorted(evs, key=lambda e: (e.start_beat, e.midi_note or 0))
 
 
-def c4_freq():
-    return midi_to_freq(60)
-
-
 # -- tempo map --
 
 def test_tempo_at_beat_gives_start_sec():
